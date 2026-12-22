@@ -22,19 +22,19 @@
   },
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
       "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
     "./package.json": "./package.json",
     "./*.js": {
-      "types": "./dist/*.d.ts",
       "development": "./src/*.ts",
+      "types": "./dist/*.d.ts",
       "default": "./dist/*.js"
     },
     "./*": {
-      "types": "./dist/*.d.ts",
       "development": "./src/*.ts",
+      "types": "./dist/*.d.ts",
       "default": "./dist/*.js"
     }
   },
