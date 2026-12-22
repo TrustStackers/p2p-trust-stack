@@ -38,6 +38,8 @@ import { logger } from '@p2p-trust-stack/core/util/logger.js';
 export interface PersonhoodAckOpParams {
   /** DID of the acknowledging party (the SENDER of the ack). */
   fromDid?: string;
+  /** The sender's CONTACT VID — the ceremony session key under TSP 1.0. */
+  fromContactDid?: string;
   /** Sender DID again — same value, kept for wire symmetry with the VRC op. */
   remoteDid?: string;
 }
@@ -75,7 +77,7 @@ export class PersonhoodAckReceiveParticipant implements Participant {
     for (const op of operations) {
       if (op.op !== 'personhood_ack') continue;
       const params = op.params as unknown as PersonhoodAckOpParams;
-      const remoteDid = params?.fromDid ?? params?.remoteDid;
+      const remoteDid = params?.fromContactDid ?? params?.fromDid;
       if (!remoteDid) {
         logger.warn(`[personhood-ack] prepare rejected for tx ${txId.slice(0, 8)}: no sender DID`);
         return 'no';

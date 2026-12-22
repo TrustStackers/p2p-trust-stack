@@ -506,6 +506,14 @@ async function advanceCeremonyInner(
         op: 'personhood_ack',
         params: {
           fromDid: ctx.identity.did,
+          // The SENDER's contact VID — the SAME key the receiver's ceremony
+          // session is stored under (`RelationshipRecord.remoteDid` resolves to
+          // the contact VID, not the real did:scid:vh). TSP 1.0 keys ceremony
+          // state on this; without it the receiver's ack lands in a *different*
+          // session than its local press, so no session ever reaches mutual ack
+          // and the personhood gate never opens. `fromDid` (the real DID) is
+          // kept for older builds that still key by it.
+          fromContactDid: ctx.identity.contactDid ?? ctx.identity.did,
           localDid: ctx.identity.did,
           remoteDid: session.remoteDid,
         },
@@ -589,6 +597,10 @@ async function advanceCeremonyInner(
           issuerDid: myDid,
           subjectDid: session.remoteDid,
           issuerVid: ctx.identity.cesrVid,
+          // The ceremony session's remote_did is the peer's CONTACT VID, so the
+          // receiver must key its inbound VRC lookup by ours — not by the real
+          // DID. See StoreRemoteVrcParams.issuerContactDid.
+          issuerContactDid: ctx.identity.contactDid ?? ctx.identity.did,
           issuerIdentity: buildIdentityRecord(ctx, myDid),
         },
       }]);

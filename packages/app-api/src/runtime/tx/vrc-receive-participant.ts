@@ -35,6 +35,14 @@ export interface StoreRemoteVrcParams {
   /** Sender's VID, used to key the mirrored ceremony session consistently. */
   issuerVid?: string;
   /**
+   * The sender's CONTACT VID — the ceremony session's `remote_did` key under
+   * TSP 1.0. Sessions are keyed (local real DID, peer contact VID), so without
+   * this the inbound VRC lookup misses the session the driver is advancing and
+   * `peer_vrc_received` never flips. `issuerDid` (the real DID) is kept for
+   * older senders.
+   */
+  issuerContactDid?: string;
+  /**
    * The sender's full identity record, shared so the receiver can populate its
    * local `identities` table (login name, role, subject kind, public keys, …).
    * The receiver re-derives the row key (deterministic UUIDv5 of the real DID)
@@ -48,6 +56,7 @@ export class VrcReceiveParticipant implements Participant {
   private readonly txDb: DataSource;
   private readonly vtcStore: VtcStore;
   private readonly ceremonyStore: VrcCeremonyStore;
+  private readonly localDid: string;
 
   constructor(
     pid: string,
@@ -55,10 +64,13 @@ export class VrcReceiveParticipant implements Participant {
     txDb: DataSource,
     vtcStore: VtcStore,
     _resolver: IdentityResolver,
+    /** This agent's real DID — the ceremony session's `local_did`. */
+    localDid: string,
   ) {
     this.pid = pid;
     this.txDb = txDb;
     this.vtcStore = vtcStore;
+    this.localDid = localDid;
     // The ceremony saga lives in the same tx-coordinator db as participant state.
     this.ceremonyStore = new VrcCeremonyStore(txDb);
   }
@@ -85,12 +97,16 @@ export class VrcReceiveParticipant implements Participant {
         );
 
         // Advance the mirrored ceremony session: the remote agent's VRC for us
-        // has now been received. Ceremony sessions are keyed by real DIDs
-        // (local_did = subjectDid, remote_did = issuerDid), so both mirrors
-        // reference the same (local,remote) DID pair and peer_vrc_received
-        // lands on the session the driver is advancing.
-        if (params.subjectDid && params.issuerDid) {
-          const session = await this.ceremonyStore.ensureSession(params.subjectDid, params.issuerDid);
+        // has now been received. Sessions are keyed (local real DID, remote
+        // CONTACT VID), so local_did is OUR real DID and remote_did is the
+        // issuer's contact VID — the two keys `acknowledgePeer` and the ack
+        // participant use, so `peer_vrc_received` lands on the session the
+        // driver is advancing.
+        if (this.localDid && params.issuerContactDid) {
+          const session = await this.ceremonyStore.ensureSession(
+            this.localDid,
+            params.issuerContactDid,
+          );
           await this.ceremonyStore.setLeg(session.sessionId, { peerVrcReceived: true });
         }
 

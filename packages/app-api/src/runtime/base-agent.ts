@@ -1032,6 +1032,9 @@ export abstract class BaseAgent implements AgentHandle {
           this._txBootstrap.txDataSource,
           this.db.vtcStore,
           this.db.resolver,
+          // Ceremony sessions are keyed (local real DID, remote contact VID);
+          // this agent's real DID is the local half.
+          this.identity.did,
         );
         this._txBootstrap.coordinator.registerParticipant(this._vrcReceiveParticipant);
         logger.info('[Agent] VRC receive participant registered');
