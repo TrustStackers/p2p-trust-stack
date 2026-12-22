@@ -33,7 +33,7 @@ import * as signatureRepo from '@p2p-trust-stack/core/db/repositories/credential
 import * as membershipsRepo from '@p2p-trust-stack/core/db/repositories/memberships-repo.js';
 import * as identitiesRepo from '@p2p-trust-stack/core/db/repositories/identities-repo.js';
 import type { DataSource } from '@p2p-trust-stack/core/db/data-source.js';
-import type { CesrVid } from '@p2p-trust-stack/core/tsp/v3/types.js';
+import type { CesrVid } from '@p2p-trust-stack/core/crypto/cesr-vid.js';
 import { asCesrVid } from '@p2p-trust-stack/core/vtc/codec.js';
 import type { CredentialRow } from '@p2p-trust-stack/core/db/repositories/credentials-repo.js';
 import type {

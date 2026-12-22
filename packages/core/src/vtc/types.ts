@@ -14,7 +14,8 @@
  */
 
 import type { DidDocument } from '../did/types.js';
-import type { Vid, CesrVid } from '../tsp/v3/types.js';
+import type { Vid } from '../tsp/wire/types.js';
+import type { CesrVid } from '../crypto/cesr-vid.js';
 
 // ---------------------------------------------------------------------------
 // Encoded forms (CESR-key VIDs)

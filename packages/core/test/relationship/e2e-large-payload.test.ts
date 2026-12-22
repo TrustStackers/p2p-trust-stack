@@ -36,7 +36,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { tspSeal } from '../../src/tsp/v3/message.js';
+import { tspSeal } from '../../src/tsp/wire/message.js';
 import { startPair, bodyOfSize } from './e2e-harness.js';
 
 /** The framing prefix of the CESR **Big** counter form (`--E#####`). */
@@ -70,7 +70,7 @@ test('e2e large payload: 12 KB TSP_GEN body survives byte-identically', async ()
     // The manager seals internally, so pin the framing separately: at this size
     // the encoder MUST emit the Big counter, which is precisely what the
     // pre-G1 decoder could not read.
-    const probe = tspSeal({
+    const probe = await tspSeal({
       vidSender: pair.identityA.did,
       vidReceiver: pair.identityB.did,
       payload: { type: 'TSP_GEN', body },
@@ -226,37 +226,58 @@ test('e2e large payload: 40 KB confidential body round-trips through the hybrid 
 });
 
 // ---------------------------------------------------------------------------
-// 4. An RFI whose inline DID document is >= 20 KB
+// 4. Message-size budget: long-form VIDs travel ONCE, short form thereafter
 // ---------------------------------------------------------------------------
 
-test('e2e large payload: RFI with a >= 20 KB inline DID document completes the handshake', async () => {
+test('e2e large payload: first contact carries the long-form DID; established traffic does not', async () => {
   // A's published document is legitimately large (many service endpoints), not
   // padded: a long-form did:peer:4 hash commits to the document body, so padded
   // JSON would fail didMethod.verify on B's side.
+  //
+  // TSP 1.0 removed the inline document from a relationship message, and this
+  // stack names a peer by its SHORT did:peer:4 once a relationship exists. The
+  // two facts are asserted together here, because they are the whole size story:
+  // the long form (which embeds the document) is what makes a first contact
+  // resolvable, and it is paid for exactly once.
   const pair = await startPair({ aExtraMultiaddrs: 400 });
   try {
     const docSize = JSON.stringify(pair.identityA.didDocument).length;
-    assert.ok(docSize >= 20 * 1024, `A's inline DID document must be >= 20 KB; got ${docSize} bytes`);
+    assert.ok(docSize >= 20 * 1024, `A's published DID document must be >= 20 KB; got ${docSize} bytes`);
 
-    // The handshake itself is the assertion: the RFI carries the large inline
-    // document, so B cannot reach 'bidirectional' unless tspOpen/peekEnvelope
-    // framed, read and parseDidDocument'd it correctly.
-    await pair.connect();
+    const short = (did: string): string => did.split(':').slice(0, 3).join(':');
+    const nonce = new Uint8Array(16).fill(0x5a);
+    const body = bodyOfSize(1024, 9);
 
-    const recordB = pair.storeB.get(pair.identityB.did, pair.identityA.did);
-    assert.ok(recordB, 'B must have a relationship record keyed by A\'s DID');
-    assert.equal(recordB!.direction, 'bidirectional');
-    assert.ok(recordB!.remoteEd25519Key, 'B must have extracted A\'s Ed25519 key from the large document');
+    // First contact: long-form DIDs, sealed to the peer's published key.
+    const firstContact = await tspSeal({
+      vidSender: pair.identityA.did,
+      vidReceiver: pair.identityB.did,
+      payload: { type: 'TSP_RFI', nonce },
+      signingSecretKey: pair.identityA.signingKeyPair.secretKey,
+      seal: { recipientAgreementKey: pair.identityB.agreementKeyPair.publicKey },
+    });
 
-    const recordA = pair.storeA.get(pair.identityA.did, pair.identityB.did);
-    assert.equal(recordA!.direction, 'bidirectional');
+    // Established relationship: short-form DIDs on both sides.
+    const established = await tspSeal({
+      vidSender: short(pair.identityA.did),
+      vidReceiver: short(pair.identityB.did),
+      payload: { type: 'TSP_GEN', body },
+      signingSecretKey: pair.identityA.signingKeyPair.secretKey,
+      seal: { recipientAgreementKey: pair.identityB.agreementKeyPair.publicKey },
+    });
 
-    // And the relationship is usable afterwards — a normal body on a link whose
-    // handshake carried 20 KB+.
-    const body = bodyOfSize(1024, 5);
-    await pair.managerA.sendMessage(pair.identityB.did, body);
-    await pair.receivedByB.waitForCount(1);
-    assert.deepEqual(pair.receivedByB.received[0].body, body);
+    assert.ok(
+      firstContact.length > docSize,
+      `a first contact embeds the long-form DID (${firstContact.length} > ${docSize})`,
+    );
+    assert.ok(
+      established.length < 2 * 1024,
+      `an established 1 KB message must stay small, got ${established.length} bytes`,
+    );
+    assert.ok(
+      established.length * 5 < firstContact.length,
+      `short-form VIDs must cut a message by at least 80% (${established.length} vs ${firstContact.length})`,
+    );
   } finally {
     await pair.stop();
   }

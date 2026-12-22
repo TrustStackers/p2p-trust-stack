@@ -32,7 +32,8 @@
  * `tsc --noEmit` is the enforcing mechanism; the test is the tripwire on the tripwire.
  */
 
-import type { CesrVid, Vid } from '../tsp/v3/types.js';
+import type { CesrVid } from '../crypto/cesr-vid.js';
+import type { Vid } from '../tsp/wire/types.js';
 import type { CesrVrc, CesrVrcSignature, Vrc } from './types.js';
 
 /** 1. The encoded model's VID fields ARE the branded CESR-key type. */

@@ -9,7 +9,7 @@
  * focused on its core coordination responsibilities.
  */
 
-import type { CesrVid } from '@p2p-trust-stack/core/tsp/v3/types.js';
+import type { CesrVid } from '@p2p-trust-stack/core/crypto/cesr-vid.js';
 import { issueVrc as issueVrcApi, verifyVrc as verifyVrcApi } from '@p2p-trust-stack/core/vtc/vtc.js';
 import { asCesrVid } from '@p2p-trust-stack/core/vtc/codec.js';
 import type { Vrc, VrcClaim, VtcGovernanceDoc, VrcVerifyResult } from '@p2p-trust-stack/core/vtc/types.js';

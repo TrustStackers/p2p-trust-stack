@@ -14,7 +14,7 @@ import type { RotationLogEntry } from '@p2p-trust-stack/core/did/rotation-types.
 import type { RelationshipRecord } from '@p2p-trust-stack/core/relationship/types.js';
 import type { Vrc, VrcClaim, VtcGovernanceDoc, VrcVerifyResult } from '@p2p-trust-stack/core/vtc/types.js';
 import type { Ed25519KeyPair } from '@p2p-trust-stack/core/crypto/primitives.js';
-import type { CesrVid } from '@p2p-trust-stack/core/tsp/v3/types.js';
+import type { CesrVid } from '@p2p-trust-stack/core/crypto/cesr-vid.js';
 import type { DiscoveredPeer } from '@p2p-trust-stack/core/transport/bootstrap-client.js';
 import type { NetworkProfile } from '@p2p-trust-stack/core/platform/network-detect.js';
 import type { ConnectivityStatus } from '@p2p-trust-stack/core/transport/relay-health.js';

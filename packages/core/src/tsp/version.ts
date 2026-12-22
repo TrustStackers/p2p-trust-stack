@@ -2,15 +2,15 @@
 // Copyright (C) 2026 Trust Stackers
 
 /**
- * TSP version string codec — Rev 3.
+ * TSP version string codec.
  *
  * Wire form: `YTSP-###` (8 chars). `YTSP-` is the TSP version code (a CESR
  * version-string tag); `###` encodes MAJOR (first char, base64url) and MINOR
  * (next two chars, base64url: MINOR = 64 * c1 + c2, range 0–4095).
  *
- * The current experimental draft version is `YTSP-AAC` = 0.2 (major 0, minor 2).
- * MAJOR signals that backward compatibility MAY not be maintained with previous
- * versions; MINOR increments within a compatible MAJOR line.
+ * The version this stack speaks is `YTSP-BAA` = 1.0. MAJOR signals that
+ * backward compatibility MAY not be maintained with previous versions; MINOR
+ * increments within a compatible MAJOR line.
  */
 
 const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
@@ -24,8 +24,8 @@ const B64_VALUE: Record<string, number> = (() => {
 /** The TSP version-string code prefix (CESR `Y` Tag7 with protocol "TSP-"). */
 export const TSP_VERSION_CODE = 'YTSP-' as const;
 
-/** The Rev 3 experimental draft version string (major 0, minor 2). */
-export const TSP_VERSION_0_2 = 'YTSP-AAC' as const;
+/** The TSP 1.0 version string (major 1, minor 0). */
+export const TSP_VERSION_1_0 = 'YTSP-BAA' as const;
 
 export interface TspVersion {
   /** 0–63. A change here MAY break backward compatibility. */
@@ -34,8 +34,11 @@ export interface TspVersion {
   minor: number;
 }
 
-/** The TSP version this build speaks (Rev 3, experimental draft 0.2). */
-export const TSP_CURRENT_VERSION: TspVersion = { major: 0, minor: 2 };
+/** The only MAJOR this build can process (TSP 1.x). */
+export const TSP_SUPPORTED_MAJOR = 1 as const;
+
+/** The TSP version this build speaks (1.0). */
+export const TSP_CURRENT_VERSION: TspVersion = { major: 1, minor: 0 };
 
 /** The TSP version string this build emits. */
 export const TSP_CURRENT_VERSION_STRING: string = encodeTspVersion(
@@ -77,3 +80,38 @@ export function decodeTspVersion(version: string): TspVersion {
   }
   return { major: a, minor: b * 64 + c };
 }
+
+/**
+ * True when this build can process a message carrying `version`.
+ *
+ * A different MAJOR cannot be assumed processable at all, so it is refused
+ * outright — there is no negotiation and no downgrade path. A newer MINOR
+ * within MAJOR 1 is accepted, since MINOR increments are compatible by
+ * definition.
+ */
+export function isSupportedVersion(version: string): boolean {
+  try {
+    return decodeTspVersion(version).major === TSP_SUPPORTED_MAJOR;
+  } catch {
+    return false;
+  }
+}
+
+/** Thrown when a message carries a TSP version this build cannot process. */
+export class TspVersionUnsupportedError extends SyntaxError {
+  readonly version: string;
+  constructor(version: string) {
+    super(
+      `unsupported TSP version ${JSON.stringify(version)}: this build speaks ` +
+      `${TSP_CURRENT_VERSION_STRING} (MAJOR ${TSP_SUPPORTED_MAJOR})`,
+    );
+    this.name = 'TspVersionUnsupportedError';
+    this.version = version;
+  }
+}
+
+/** Throw unless `version` is processable by this build. */
+export function assertSupportedVersion(version: string): void {
+  if (!isSupportedVersion(version)) throw new TspVersionUnsupportedError(version);
+}
+

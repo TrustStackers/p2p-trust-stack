@@ -25,7 +25,7 @@ import { cesrEncode, CESR_CODES } from '../../src/crypto/cesr.js';
 import { Libp2pTransport } from '../../src/transport/index.js';
 import { RelationshipManager } from '../../src/relationship/manager.js';
 import { encodeOobi } from '../../src/relationship/oobi.js';
-import { tspSeal } from '../../src/tsp/v3/message.js';
+import { tspSeal } from '../../src/tsp/wire/message.js';
 import { generateEd25519KeyPair } from '../../src/crypto/primitives.js';
 
 // The node/identity/store helpers and the waiters live in ./e2e-harness.ts so
@@ -173,7 +173,7 @@ test('e2e Direct Mode: TSP_GEN from unknown sender is discarded', async () => {
   try {
     // C sends a raw TSP_GEN directly to A without any relationship.
     const body = new TextEncoder().encode('Unauthorized message from C');
-    const sealed = tspSeal({
+    const sealed = await tspSeal({
       vidSender: identityC.did,
       vidReceiver: identityA.did,
       payload: { type: 'TSP_GEN', body },
@@ -241,14 +241,16 @@ test('e2e Direct Mode: an RFI whose document is not the claimed sender is refuse
 
   try {
     // ── The forgery ────────────────────────────────────────────────────────
-    // Sender slot = A (the claimed identity the digest covers), document =
-    // Mallory's, signature = Mallory's key over a Mallory-signed message. The
-    // addressee is A, so the receiver's addressee check passes too.
+    // Sender slot = A (the identity whose keys the receiver will RESOLVE), but
+    // the message is signed with Mallory's key. Under TSP 1.0 the receiver keys
+    // the signature check off the resolved document for VID_sndr, so a message
+    // that names one identity and is signed by another cannot verify at all —
+    // the old inline-document variant of this attack no longer exists.
     const nonce = new Uint8Array(16).fill(0x9c);
-    const forged = tspSeal({
+    const forged = await tspSeal({
       vidSender: identityA.did,
       vidReceiver: identityA.did,
-      payload: { type: 'TSP_RFI', nonce, didDocument: identityM.didDocument },
+      payload: { type: 'TSP_RFI', nonce },
       signingSecretKey: identityM.signingKeyPair.secretKey,
     });
     await transportM.send(forged, aAddr);

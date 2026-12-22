@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Trust Stackers
 
 /**
- * Tests for the TSP version string codec (Rev 3).
+ * Tests for the TSP version string codec.
  *
  * Run with:
- *   node --experimental-strip-types --loader ./test-loader.mjs --test test/tsp/version.test.ts
+ *   node --conditions=development --experimental-strip-types --loader ./test-loader.mjs \
+ *     --test test/tsp/version.test.ts
  */
 
 import { test } from 'node:test';
@@ -13,24 +14,37 @@ import assert from 'node:assert/strict';
 import {
   encodeTspVersion,
   decodeTspVersion,
+  isSupportedVersion,
+  assertSupportedVersion,
   TSP_VERSION_CODE,
-  TSP_VERSION_0_2,
+  TSP_VERSION_1_0,
   TSP_CURRENT_VERSION,
   TSP_CURRENT_VERSION_STRING,
+  TspVersionUnsupportedError,
 } from '../../src/tsp/version.js';
 
-test('encode 0.2 produces YTSP-AAC', () => {
-  assert.equal(encodeTspVersion(0, 2), 'YTSP-AAC');
+test('encode 1.0 produces YTSP-BAA', () => {
+  assert.equal(encodeTspVersion(1, 0), 'YTSP-BAA');
 });
 
-test('TSP_VERSION_0_2 equals YTSP-AAC and decodes to 0.2', () => {
-  assert.equal(TSP_VERSION_0_2, 'YTSP-AAC');
-  assert.deepEqual(decodeTspVersion(TSP_VERSION_0_2), { major: 0, minor: 2 });
+test('TSP_VERSION_1_0 equals YTSP-BAA and decodes to 1.0', () => {
+  assert.equal(TSP_VERSION_1_0, 'YTSP-BAA');
+  assert.deepEqual(decodeTspVersion(TSP_VERSION_1_0), { major: 1, minor: 0 });
 });
 
-test('TSP_CURRENT_VERSION is 0.2 and its string is YTSP-AAC', () => {
-  assert.deepEqual(TSP_CURRENT_VERSION, { major: 0, minor: 2 });
-  assert.equal(TSP_CURRENT_VERSION_STRING, 'YTSP-AAC');
+test('the version this build speaks is 1.0', () => {
+  assert.deepEqual(TSP_CURRENT_VERSION, { major: 1, minor: 0 });
+  assert.equal(TSP_CURRENT_VERSION_STRING, 'YTSP-BAA');
+  assert.ok(TSP_CURRENT_VERSION_STRING.startsWith(TSP_VERSION_CODE));
+});
+
+test('isSupportedVersion accepts MAJOR 1 only', () => {
+  assert.equal(isSupportedVersion('YTSP-BAA'), true);
+  assert.equal(isSupportedVersion(encodeTspVersion(1, 7)), true, 'a newer MINOR is compatible');
+  assert.equal(isSupportedVersion('YTSP-AAC'), false, 'the 0.2 draft is not processable');
+  assert.equal(isSupportedVersion(encodeTspVersion(2, 0)), false);
+  assert.equal(isSupportedVersion('nonsense'), false);
+  assert.throws(() => assertSupportedVersion('YTSP-AAC'), TspVersionUnsupportedError);
 });
 
 test('encode/decode round trips across the value range', () => {

@@ -136,6 +136,15 @@ export interface DiscoveredPeer {
   vid?: string;
   /** The peer's real DID, carried by the strict 4-item OOBI. */
   did?: string;
+  /**
+   * The peer's self-resolving CONTACT VID (long-form `did:peer:4`) when the
+   * bootstrap payload advertises one.
+   *
+   * TSP 1.0 gives a receiver no way to be handed a document inside a message, so
+   * this is the only thing an agent can resolve about a server it has never met.
+   * Without it no RFI can be addressed correctly.
+   */
+  contactDid?: string;
   /** Network/group (namespace) this peer belongs to, e.g. 'p2pts'. */
   net?: string;
   /** The peer's user name (bootstrap-facing), resolvable as vta:<net>:<agentName>. */
@@ -370,6 +379,16 @@ export class BootstrapClient {
     vid?: string,
     identity?: { vtaUuid?: string; realDid?: string; name?: string; subjectKind?: string },
     designation?: { net?: string; agentName?: string; vtnName?: string; nameUri?: string; test?: boolean },
+    /**
+     * The registrant's self-resolving CONTACT VID (long-form `did:peer:4`), from
+     * `deriveContactDid`.
+     *
+     * TSP 1.0 has no inline document, so this is the ONLY address a peer can
+     * resolve for another peer it has never met — without it an agent discovers a
+     * server it cannot send an RFI to. Advertised verbatim; the bootstrap stores
+     * and re-serves it.
+     */
+    contactDid?: string,
   ): Promise<BootstrapResult> {
     const peerId = node.peerId.toString();
 
@@ -411,6 +430,12 @@ export class BootstrapClient {
     }
     if (designation?.test) {
       msgObj.test = true;
+    }
+    // The contact VID (TSP 1.0). Sent as its own field, never squeezed into `vid`:
+    // `vid` is a CESR Ed25519 key that `decodeOobi` runs through `cesrDecode`,
+    // while this is a did:peer:4 string. Conflating them breaks both.
+    if (contactDid) {
+      msgObj.contactDid = contactDid;
     }
     const msg = JSON.stringify(msgObj);
 

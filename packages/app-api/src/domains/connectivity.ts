@@ -304,11 +304,22 @@ export function createConnectivityApi(ctx: DomainContext): ConnectivityApi {
         serverRelayPrefix: agent.getBootstrapRelayAddr?.(),
         localLanIps: getLocalLanIps(),
       });
+      // The OOBI must name a VID the agent can RESOLVE: the server's self-resolving
+      // contact DID (long-form did:peer:4). A server that advertises none cannot be
+      // joined — we would be dialling a DID we cannot obtain keys for.
+      const contactDid = option.contactDid;
+      if (!contactDid) {
+        throw new UtilityServerUnavailableError(
+          `join the VTN "${wanted}" (the server advertises no self-resolving contact VID, so ` +
+          `its keys cannot be resolved on first contact)`,
+        );
+      }
       const oobi = encodeOobi({
         cesrVid: option.vid,
         peerId: option.peerId,
         multiaddrs: dialCandidateAddrs(candidates),
         did: option.did,
+        contactDid,
       });
       await agent.configureUtilityServer({ utilityServerOobi: oobi });
       announceConnectionChanged();

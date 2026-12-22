@@ -36,32 +36,34 @@
  * Reference: docs/implementation-plan-step4.md, docs/implementation-plan-step6.md
  */
 
-import {
-  tspSeal,
-  tspOpen,
-  peekEnvelope,
-  encodeAad,
-  computeSaidDigest,
-  TSP_HPKE_INFO,
-} from '../tsp/v3/message.js';
-import {
-  hpkeBaseSeal,
-  importHpkePublicKey,
-} from '../crypto/primitives.js';
-import { hpkeHybridSeal } from '../crypto/ml-kem-x25519.js';
+import { tspSeal, tspOpen, peekEnvelope, TspDecryptError } from '../tsp/wire/message.js';
+import { computeSaidDigest } from '../tsp/wire/payload.js';
+import type {
+  TspRfiPayload,
+  TspRfaPayload,
+  TspDigest,
+  TspEnvelope,
+  TspDecryptionKeys,
+  TspSealTarget,
+  Vid,
+} from '../tsp/wire/types.js';
 import { DidPeer4Method } from '../did/did-peer4-method.js';
 import type { DidMethod } from '../did/did-method.js';
 
 import type { TspTransport, TransportAddress } from '../transport/types.js';
 import type { DidDocument } from '../did/types.js';
-import type { TspRfiPayload, TspRfaPayload, Vid } from '../tsp/v3/types.js';
 import { ceremonyTrace } from './ceremony-trace.js';
-import { verifyRfiDigest, verifyRfaDigests, verifySenderDocumentBinding } from './handshake-verify.js';
-import { openConfidentialBody } from './confidential-open.js';
+import { classifyRfd, verifyRfiDigest, verifyRfaDigests } from './handshake-verify.js';
+import { isLongFormPeer4 } from './contact-did.js';
 import { decodeOobi, verifyOobiSignature } from './oobi.js';
 import { RelationshipStore } from './store.js';
 import type { LocalIdentity, OobiPayload, RelationshipRecord } from './types.js';
-import { extractEd25519PublicKey, extractMlDsa65PublicKey } from './key-extract.js';
+import {
+  extractEd25519PublicKey,
+  extractHybridKemPublicKey,
+  extractMlDsa65PublicKey,
+  extractX25519PublicKey,
+} from './key-extract.js';
 import { logger } from '../util/logger.js';
 
 
@@ -123,6 +125,11 @@ export class RelationshipManager {
   private readonly store: RelationshipStore;
   private readonly identity: LocalIdentity;
   private readonly didMethod: DidMethod;
+  /**
+   * The did:peer:4 method, used to resolve a peer's CONTACT VID whatever our own
+   * identity's method is (a did:scid:vh agent still receives did:peer:4 VIDs).
+   */
+  private readonly peer4Method: DidMethod = new DidPeer4Method();
   private readonly oobiSignaturePolicy: OobiSignaturePolicy;
   private readonly resolvePeerDocument?: (did: string) => Promise<DidDocument | undefined>;
   private genMessageHandler?: (remoteDid: Vid, body: Uint8Array, confidential: boolean) => void;
@@ -178,6 +185,133 @@ export class RelationshipManager {
     );
   }
 
+
+  // ---------------------------------------------------------------------------
+  // VID forms, keys and resolution (TSP 1.0 receive procedure)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * The short form of a `did:peer:4` long-form DID.
+   *
+   * The long form embeds the whole document (thousands of characters) and is what
+   * a receiver needs to resolve a sender it has never met. Once a relationship
+   * exists both sides hold each other's document, so messages can name the short
+   * form (57 characters) and cut a typical message by ~95%. Only `did:peer:4` is
+   * shortened: other methods have their own forms.
+   */
+  private shortDid(did: string): string {
+    if (!did.startsWith('did:peer:4')) return did;
+    const parts = did.split(':');
+    return parts.length > 3 ? parts.slice(0, 3).join(':') : did;
+  }
+
+  /** The VID to name for a peer on the wire: the long form until a relationship exists. */
+  private wireVidFor(did: string, established: boolean): string {
+    return established ? this.shortDid(did) : did;
+  }
+
+  /**
+   * The contact VID this endpoint names itself by: a long-form `did:peer:4` that
+   * a peer can resolve offline, which is what TSP 1.0's receiver-side resolution
+   * needs on first contact. Equals the identity DID for a `did:peer:4` identity.
+   */
+  private get contactVid(): string {
+    return this.identity.contactDid ?? this.identity.did;
+  }
+
+  /**
+   * True when `vid` names this endpoint, in any form we answer to: the identity
+   * DID, the self-resolving contact VID, or either one's short form.
+   */
+  private isOurVid(vid: Vid | null): boolean {
+    if (!vid) return false;
+    for (const ours of [this.identity.did, this.contactVid]) {
+      if (vid === ours || vid === this.shortDid(ours)) return true;
+    }
+    return false;
+  }
+
+  /** This endpoint's decryption keys, with the expected KEM first. */
+  private decryptionKeys(expectHybrid: boolean): TspDecryptionKeys {
+    return {
+      agreementKeyPair: this.identity.agreementKeyPair,
+      hybridKemKeyPair: this.identity.hybridKemKeyPair,
+      expectHybrid,
+    };
+  }
+
+  /** Whether our stored view of a peer says it publishes a hybrid KEM key. */
+  private peerExpectsHybrid(remoteDid: string): boolean {
+    const record = this.store.get(this.identity.did, remoteDid);
+    return !!record?.remoteHybridKemKey;
+  }
+
+  /**
+   * Resolve a sender VID to its DID document, and hence to its verification key.
+   *
+   * The order is deliberate and each step is strictly stronger than the next:
+   *
+   *  1. a LONG-FORM `did:peer:4` embeds its document, and its hash commits to it,
+   *     so it resolves offline and self-certifies — this is what makes a first
+   *     contact work with no inline document and no network;
+   *  2. a SHORT-FORM DID we already hold a document for (any established
+   *     relationship, in either direction);
+   *  3. the caller's anchored lookup (the agent asks its VTA; the utility server
+   *     reads its own database) — the only source for a `did:scid:vh` peer.
+   *
+   * @returns the canonical (long-form) DID plus its document, or `undefined`
+   */
+  private async resolveSenderDocument(
+    vid: Vid,
+  ): Promise<{ did: string; document: DidDocument } | undefined> {
+    if (isLongFormPeer4(vid)) {
+      try {
+        // Resolve with the PEER4 method, never with this endpoint's own method:
+        // a did:scid:vh agent still receives did:peer:4 contact VIDs, and
+        // resolving one through the scid:vh method asks for a rotation log that
+        // does not exist for it.
+        const document = this.peer4Method.resolve(vid);
+        // The hash commits to the document: a tampered long form fails here.
+        if (await this.peer4Method.verify(vid)) return { did: vid, document };
+        logger.warn(`[RM:resolve] long-form DID ${shortVid(vid)} does not verify against its own hash`);
+      } catch (err) {
+        logger.warn(`[RM:resolve] could not resolve long-form DID ${shortVid(vid)}: ${(err as Error)?.message ?? err}`);
+      }
+    }
+
+    const stored = this.store.findDidDocument(vid);
+    if (stored) return stored;
+
+    if (this.resolvePeerDocument) {
+      const document = await this.resolvePeerDocument(vid);
+      if (document?.id) return { did: document.id, document };
+    }
+
+    return undefined;
+  }
+
+  /**
+   * Where to seal a message for a peer, from the document we resolved for it.
+   *
+   * `undefined` when the document publishes no encryption key: the caller must
+   * then send signed-only rather than invent a key.
+   */
+  private sealTargetFor(document: DidDocument): TspSealTarget | undefined {
+    let hybridKemKey: Uint8Array | undefined;
+    let agreementKey: Uint8Array | undefined;
+    try {
+      hybridKemKey = extractHybridKemPublicKey(document);
+    } catch {
+      hybridKemKey = undefined;
+    }
+    try {
+      agreementKey = extractX25519PublicKey(document);
+    } catch {
+      agreementKey = undefined;
+    }
+    if (!hybridKemKey && !agreementKey) return undefined;
+    return { recipientKemKey: hybridKemKey, recipientAgreementKey: agreementKey };
+  }
 
   // ---------------------------------------------------------------------------
   // Start — register the onMessage handler
@@ -410,32 +544,46 @@ export class RelationshipManager {
       multiaddrs: oobi.multiaddrs,
     };
 
-    // Workstream A: when the OOBI carries the sender's real DID, key the stub
-    // identity row by that DID (stable DID/UUID) rather than the ephemeral VID.
-    // The ephemeral VID remains the TSP signing identity (remoteDid fallback).
-    const remoteDid = oobi.did;
-    const remoteMethod = oobi.did.startsWith('did:scid:vh:')
-      ? 'did:scid:vh'
-      : 'did:peer:4';
+    // The CONTACT VID is what a peer resolves: a long-form did:peer:4 that
+    // embeds the document, so a first contact needs no resolver and no network.
+    // The identity DID may need a support system (did:scid:vh needs its rotation
+    // log), which TSP 1.0 gives a receiver no way to obtain from the message.
+    const remoteContactDid = oobi.contactDid ?? oobi.did;
+    const remoteDid = remoteContactDid;
+    const remoteMethod = methodOf(remoteDid);
 
-    const { sealed, digest } = buildRfi({
-      localDid: this.identity.did,
-      remoteDid: oobi.did,
-      localDidDocument: this.identity.didDocument,
+    // That document is self-describing, so the invite can be sealed to the peer's
+    // published encryption key with no network round trip — which is what lets a
+    // first contact be confidential.
+    let peerDocument: DidDocument | undefined;
+    try {
+      peerDocument = this.didMethod.resolve(remoteContactDid);
+    } catch {
+      peerDocument = await this.resolvePeerDocument?.(remoteContactDid);
+    }
+
+    const { sealed, digest } = await buildRfi({
+      localWireVid: this.contactVid,
+      remoteWireVid: remoteContactDid,
+      seal: peerDocument ? this.sealTargetFor(peerDocument) : undefined,
       signingSecretKey: this.identity.signingKeyPair.secretKey,
     });
 
     // Store the outbound-pending record before sending (so we can match the RFA).
-    // The initiator does NOT have the remote peer's DID document yet —
-    // only the OOBI's VID and transport info. The responder's DID document
-    // arrives in the RFA payload and is stored by processRfa().
+    // The initiator does NOT have the remote peer's DID document yet — only the
+    // OOBI's DID and transport info. The responder's document is resolved when
+    // its accept arrives.
     this.store.insertOutbound({
       localDid: this.identity.did,
       localMethod: this.didMethod.methodName,
       remoteDid,
       remoteMethod,
+      // The peer's contact document is self-describing, so we can store it (and
+      // its keys) immediately instead of waiting for the accept.
+      didDocument: peerDocument,
       remoteTransport,
-      rfiDigest: digest,
+      rfiDigest: digest.bytes,
+      rfiDigestCode: digest.code,
       subjectKind,
     });
 
@@ -537,221 +685,206 @@ export class RelationshipManager {
     message: Uint8Array,
     fromAddr: TransportAddress,
   ): Promise<void> {
-    // Peek at the payload type without full verification first.
-    // We need to extract the didDocument from the payload to get the sender's
-    // public key before we can call tspOpen(). So we do a two-pass approach:
-    //   1. Decode the outer frame to extract the inner payload group.
-    //   2. Parse the inner payload to get the type and didDocument.
-    //   3. Extract the sender's Ed25519 public key from the didDocument.
-    //   4. Call tspOpen() with the extracted public key to verify the signature.
-
-    let payloadType: string;
-    let senderPublicKey: Uint8Array;
-    let senderDidDocument: DidDocument | undefined;
-    let vidSenderFromPeek: Vid | undefined;
-
+    // TSP 1.0 receive procedure (§3.6), in order:
+    //   1. parse the envelope (structure, version, canonical encoding, framing)
+    //   2. resolve VID_sndr to its document/keys
+    //   3. verify the signature,
+    //   4. decrypt (the payload type is unknowable before this for a sealed
+    //      message), checking the inner sender VID against the envelope,
+    //   5. dispatch on the decrypted payload type.
+    let peeked: ReturnType<typeof peekEnvelope>;
     try {
-      const peek = peekEnvelope(message);
-      payloadType = peek.payloadType;
-      senderDidDocument = peek.didDocument;
-      vidSenderFromPeek = peek.vidSender;
-      logger.info(`[RM:handleMessage] ← type=${payloadType} fromPeerId=${fromAddr.peerId?.slice(0,12) ?? 'none'} msgLen=${message.length}`);
-
-      if (payloadType === 'TSP_GEN' || payloadType === 'TSP_GEN_CONFIDENTIAL') {
-        // Step 6/7: dispatch TSP_GEN and TSP_GEN_CONFIDENTIAL to processGen() using the relationship table.
-        // Pass fromAddr so processGen() can update the stored transport if the peer's address changed.
-        await this.processGen(message, vidSenderFromPeek, fromAddr);
-        return;
-      }
-
-      if (payloadType === 'TSP_RFD') {
-        // A decline carries no DID document, so it must be handled BEFORE the
-        // didDocument guard below (which would otherwise drop it as a malformed
-        // RFI/RFA and leave the initiator waiting out its full timeout).
-        await this.processRfd(vidSenderFromPeek, message, fromAddr);
-        return;
-      }
-
-      if (!senderDidDocument) {
-        logger.warn('[RelationshipManager] received RFI/RFA without didDocument, ignoring');
-        return;
-      }
-
-      // Extract the sender's Ed25519 public key from the inlined didDocument.
-      senderPublicKey = extractEd25519PublicKey(senderDidDocument);
+      peeked = peekEnvelope(message);
     } catch (err) {
-      logger.warn('[RelationshipManager] failed to peek payload type:', err);
-      return;
-    }
-
-    // Now call tspOpen() with the extracted public key to verify the signature.
-    let envelope: ReturnType<typeof tspOpen>;
-    try {
-      envelope = tspOpen({ message, senderPublicKey });
-    } catch (err) {
-      logger.warn('[RelationshipManager] tspOpen failed:', err);
-      return;
-    }
-
-    // The inline document is the ONLY source of the sender's Ed25519 key — the
-    // key that just verified this message's signature — while the envelope's
-    // sender VID is what several paths treat as the peer's identity (the
-    // relationship-record lookup for TSP_GEN, markRejected, the ceremony trace).
-    // Nothing used to check that the two agreed, so a peer could name one
-    // identity in the envelope and supply another's document. Refuse the
-    // contradiction loudly rather than persisting a relationship whose claimed
-    // identity and trusted keys disagree.
-    const bindingCheck = verifySenderDocumentBinding({
-      vidSender: envelope.vidSender,
-      document: senderDidDocument,
-    });
-    if (!bindingCheck.ok) {
-      // Narrow to the RFI payload so the decline can carry the offending
-      // digest (the union is not narrowed by a runtime flag).
-      const rfiPayload = envelope.payload.type === 'TSP_RFI' ? envelope.payload : undefined;
-      logger.error(
-        `[RM:handleMessage] REJECT ${bindingCheck.reason} (${bindingCheck.detail}) ` +
-        `type=${envelope.payload.type} fromPeerId=${fromAddr.peerId?.slice(0, 12) ?? 'none'}` +
-        (rfiPayload ? ' → declining with XRFD' : ' — accept ignored, relationship NOT established'),
+      // Structural/version failures are reported, never silently swallowed: a
+      // hidden parse failure is what made the old handshake time out with no
+      // explanation anywhere.
+      logger.warn(
+        `[RM:handleMessage] rejecting malformed message from peerId=${fromAddr.peerId?.slice(0, 12) ?? 'none'}: ` +
+        `${(err as Error)?.message ?? err}`,
       );
-      ceremonyTrace.error('handleMessage', bindingCheck.reason);
-      if (rfiPayload) {
-        await this.declineInvite(envelope.vidSender, rfiPayload.digest, fromAddr);
+      return;
+    }
+
+    // Step 1/2: the pair must name us, and we must be able to resolve the sender.
+    if (!this.isOurVid(peeked.vidReceiver)) {
+      logger.warn(
+        `[RM:handleMessage] ignoring message addressed to ${shortVid(peeked.vidReceiver)} ` +
+        `(not one of this endpoint's DIDs)`,
+      );
+      return;
+    }
+
+    let resolved: { did: string; document: DidDocument } | undefined;
+    try {
+      resolved = await this.resolveSenderDocument(peeked.vidSender);
+    } catch (err) {
+      logger.warn(`[RM:handleMessage] sender resolution threw: ${(err as Error)?.message ?? err}`);
+      return;
+    }
+    if (!resolved) {
+      logger.warn(
+        `[RM:handleMessage] cannot resolve sender ${shortVid(peeked.vidSender)} — no local document, ` +
+        `no anchored lookup; dropping (a relationship cannot be formed without its keys)`,
+      );
+      return;
+    }
+
+    const senderPublicKey = extractEd25519PublicKey(resolved.document);
+
+    // Steps 3–4: verify the signature, decrypt, and check the inner sender VID.
+    let envelope: TspEnvelope;
+    try {
+      envelope = await tspOpen({
+        message,
+        senderPublicKey,
+        decryption: this.decryptionKeys(this.peerExpectsHybrid(resolved.did)),
+      });
+    } catch (err) {
+      if (err instanceof TspDecryptError) {
+        logger.warn(
+          `[RM:handleMessage] could not open a confidential message from ${shortVid(peeked.vidSender)}: ` +
+          `${err.message}`,
+        );
+      } else {
+        logger.warn(
+          `[RM:handleMessage] tspOpen rejected a message from ${shortVid(peeked.vidSender)}: ` +
+          `${(err as Error)?.message ?? err}`,
+        );
       }
       return;
     }
 
-    // Verify the DID document is self-consistent (for did:peer:4 long-form DIDs).
-    // A long-form did:peer:4 contains a colon after the hash component (e.g., did:peer:4<hash>:<suffix>).
-    // Short-form DIDs (no second colon) and non-did:peer:4 DIDs are not verified here.
-    // verifyDidPeer4 is async (uses multiformats sha256.digest), so we await it.
-    const isLongFormPeer4 = senderDidDocument.id &&
-      senderDidDocument.id.startsWith('did:peer:4') &&
-      senderDidDocument.id.slice('did:peer:4'.length).includes(':');
-    if (isLongFormPeer4) {
-      try {
-        const isValid = await this.didMethod.verify(senderDidDocument.id!);
-        if (!isValid) {
-          logger.warn('[RelationshipManager] didMethod.verify returned false, ignoring message');
-          return;
-        }
-      } catch (err) {
-        logger.warn('[RelationshipManager] didMethod.verify failed:', err);
+    // Step 5: dispatch on the payload that was actually inside.
+    const canonicalDid = resolved.did;
+    logger.info(
+      `[RM:handleMessage] ← type=${envelope.payload.type} from=${shortVid(envelope.vidSender)} ` +
+      `confidential=${envelope.confidential} msgLen=${message.length}`,
+    );
 
+    switch (envelope.payload.type) {
+      case 'TSP_PAD':
+        // A padding message carries no information: discard it silently (§7.7.1).
         return;
-      }
-    }
 
-    // Dispatch by payload type.
-    if (envelope.payload.type === 'TSP_RFI') {
-      ceremonyTrace.rfiReceived({ vidSender: envelope.vidSender, fromPeerId: fromAddr.peerId });
-      await this.processRfi(envelope.vidSender, envelope.payload, fromAddr, senderDidDocument, envelope.vidReceiver);
-    } else if (envelope.payload.type === 'TSP_RFA') {
-      ceremonyTrace.rfaReceived({ vidSender: envelope.vidSender, digestMatch: true });
-      await this.processRfa(envelope.vidSender, envelope.payload, fromAddr, senderDidDocument, envelope.vidReceiver);
+      case 'TSP_RFI':
+        ceremonyTrace.rfiReceived({ vidSender: envelope.vidSender, fromPeerId: fromAddr.peerId });
+        await this.processRfi(envelope, resolved, fromAddr, canonicalDid);
+        return;
+
+      case 'TSP_RFA':
+        ceremonyTrace.rfaReceived({ vidSender: envelope.vidSender, digestMatch: true });
+        await this.processRfa(envelope, resolved, fromAddr, canonicalDid);
+        return;
+
+      case 'TSP_RFD':
+        await this.processRfd(envelope, resolved, fromAddr, canonicalDid);
+        return;
+
+      case 'TSP_GEN':
+      case 'TSP_CTL':
+        await this.processGen(envelope, fromAddr, canonicalDid);
+        return;
+
+      default:
+        logger.warn('[RM:handleMessage] unhandled payload type after open');
+        return;
     }
   }
+
 
   // ---------------------------------------------------------------------------
   // Internal: processRfi
   // ---------------------------------------------------------------------------
 
   private async processRfi(
-    vidSender: Vid,
-    payload: TspRfiPayload,
+    envelope: TspEnvelope,
+    resolved: { did: string; document: DidDocument },
     fromAddr: TransportAddress,
-    senderDidDocument: DidDocument,
-    /** Receiver VID from the signature-verified envelope (for the addressee check). */
-    receiverVid: Vid | null,
+    canonicalDid: string,
   ): Promise<void> {
+    const vidSender = envelope.vidSender;
+    const payload = envelope.payload as TspRfiPayload;
+
     // Verify the self-addressing digest (spec 7.2.1) before acting on the invite.
-    // A mismatch is LOUD: we decline with an XRFD carrying the offending digest so
-    // the sender fails immediately instead of waiting out a 30 s timeout with no
-    // explanation. (This used to `return` silently — which is how a stale or
-    // mismatched OOBI `did` presented as "the ceremony just times out".)
+    // The digest covers the RECEIVER VID as it appears on the wire, and the VID
+    // the payload itself carried — which is the real sender for a confidential
+    // invite and NULL for a signed-only one.
     const rfiCheck = verifyRfiDigest({
       vidSender,
-      localDid: this.identity.did,
+      localDid: envelope.vidReceiver!, // proven to name us before this point
+      payloadVidSender: envelope.payloadVidSender,
       nonce: payload.nonce,
       digest: payload.digest,
-      receiverVid,
     });
-    if (!rfiCheck.ok) {
+    if (!rfiCheck.ok || !payload.digest) {
+      const reason = rfiCheck.ok ? 'missing digest' : `${rfiCheck.reason} (${rfiCheck.detail})`;
       logger.error(
-        `[RM:processRfi] REJECT ${rfiCheck.reason} (${rfiCheck.detail}) ` +
-        `from=${vidSender.slice(0, 24)}... → declining with XRFD`,
+        `[RM:processRfi] REJECT ${reason} from=${shortVid(vidSender)} → declining with XRFD`,
       );
-      ceremonyTrace.error('processRfi', rfiCheck.reason);
+      ceremonyTrace.error('processRfi', rfiCheck.ok ? 'rfi_digest_mismatch' : rfiCheck.reason);
       await this.declineInvite(vidSender, payload.digest, fromAddr);
       return;
     }
 
-    // Workstream A: the RFI carries the sender's real DID document; key the
-    // inbound identity by that stable DID, falling back to the VID for legacy
-    // handshakes.
-    const realDid = senderDidDocument.id!;
-    const realMethod = realDid.startsWith('did:scid:vh:') ? 'did:scid:vh' : 'did:peer:4';
-
-    // Upsert the inbound record (applies lower-digest-wins if there's a race).
-    // The remote peer's keys are stored in did_documents via
-    // resolveRemoteIdentity() during upsert, and resolved at query time
-    // via FK join on remote_did_document_id → did_documents.document_json.
+    // Upsert the inbound record. Keyed by the CANONICAL (long-form) DID so a peer
+    // that named itself by its short form still lands on the same row.
     const result = this.store.upsertInbound({
       localDid: this.identity.did,
       localMethod: this.didMethod.methodName,
-      remoteDid: realDid,
-      remoteMethod: realMethod,
-      didDocument: senderDidDocument,
+      remoteDid: canonicalDid,
+      remoteMethod: methodOf(canonicalDid),
+      didDocument: resolved.document,
       remoteTransport: fromAddr,
-      rfiDigest: payload.digest!,
+      rfiDigest: payload.digest.bytes,
+      rfiDigestCode: payload.digest.code,
     });
 
     // Self-heal the remote's endpoint: the RFI's live fromAddr.peerId is the
-    // sender's CURRENT node key. Record it (retiring superseded endpoints) so
-    // this side reaches the peer correctly even after it re-keyed on restart.
+    // sender's CURRENT node key.
     if (fromAddr?.peerId) {
-      this.store.recordEndpointForRemote(this.identity.did, realDid, fromAddr.peerId);
+      this.store.recordEndpointForRemote(this.identity.did, canonicalDid, fromAddr.peerId);
     }
 
     ceremonyTrace.relationshipUpdated({
-      localDid: this.identity.did, remoteDid: vidSender,
+      localDid: this.identity.did,
+      remoteDid: vidSender,
       direction: result === 'rejected-lower-digest' ? 'outbound' : 'inbound',
       status: result === 'rejected-lower-digest' ? 'pending' : 'established',
     });
 
     if (result === 'rejected-lower-digest') {
-      // Our outbound RFI has a lower digest — we win, they should accept ours.
-      // Do not send an RFA; wait for their RFA to arrive.
+      // Our own invite's digest is lower, so ours wins (§7.2.3): stay quiet and
+      // wait for their accept instead of answering theirs.
+      logger.info(
+        `[RM:processRfi] crossing invites with ${shortVid(vidSender)}: our digest is lower, waiting for their RFA`,
+      );
       return;
     }
 
-    // Send TSP_RFA in response.
-    const { sealed, replyDigest } = buildRfa({
-      localDid: this.identity.did,
-      remoteDid: vidSender,
-      localDidDocument: this.identity.didDocument,
-      rfiDigest: payload.digest!,
+    // Answer with an accept, sealed to the peer's published encryption key.
+    const { sealed, replyDigest } = await buildRfa({
+      localWireVid: this.contactVid,
+      remoteWireVid: vidSender,
+      rfiDigest: payload.digest,
+      seal: this.sealTargetFor(resolved.document),
       signingSecretKey: this.identity.signingKeyPair.secretKey,
     });
 
     await this.transport.send(sealed, fromAddr);
 
-    // Store the RFA reply digest on the relationship record (proof that we responded).
-    this.store.setRfaReplyDigest(this.identity.did, realDid, replyDigest);
-
-    // Once the RFA is sent, the responder considers the relationship bidirectional.
-    // (The initiator will confirm bidirectional when it receives this RFA.)
+    this.store.setRfaReplyDigest(this.identity.did, canonicalDid, replyDigest.bytes);
     this.store.confirmBidirectional({
       localDid: this.identity.did,
-      remoteDid: realDid,
+      remoteDid: canonicalDid,
       remoteTransport: fromAddr,
-      rfaReplyDigest: replyDigest,
+      rfaReplyDigest: replyDigest.bytes,
     });
 
-    // Notify upper layer (BaseAgent) that a bidirectional relationship was formed.
     ceremonyTrace.bidirectional({ remoteDid: vidSender });
-    this.onBidirectional?.(vidSender);
+    this.onBidirectional?.(canonicalDid);
   }
+
 
   // ---------------------------------------------------------------------------
   // sendMessage — send a TSP_GEN application message (Step 6)
@@ -770,61 +903,60 @@ export class RelationshipManager {
    * @throws Error if the relationship record has no stored remoteTransport
    */
   /**
-   * Send a confidential application message (TSP_GEN_CONFIDENTIAL) to an established peer.
+   * Send a CONFIDENTIAL application message to an established peer.
    *
-   * The body is HPKE-Auth encrypted using the local X25519 agreement key (sender)
-   * and the remote peer's X25519 key (recipient), then signed with the local Ed25519
-   * signing key via tspSeal().
+   * The whole payload — type code, the sender's VID, padding and body — is sealed
+   * to the peer's published encryption key and then signed, which is what TSP 1.0
+   * means by a confidential message. Use this for anything that carries content:
+   * credentials, coordinator operations, chat.
    *
-   * @param remoteDid  CESR-encoded Ed25519 public key of the remote peer
-   * @param body       Application-level message body (arbitrary bytes)
-   * @throws Error if no bidirectional relationship exists for remoteDid
-   * @throws Error if the relationship record has no stored remoteX25519Key
+   * @param remoteDid  the peer's DID
+   * @param body       application-level message body (arbitrary bytes)
+   * @throws Error if no bidirectional relationship exists, or the peer publishes
+   *         no encryption key (in which case signed-only is the only option)
    */
    async sendConfidentialMessage(
      remoteDid: Vid,
      body: Uint8Array,
      _onStatus?: (message: string) => void,
    ): Promise<void> {
-     const didShort = remoteDid.slice(0, 12);
+     const didShort = shortVid(remoteDid);
 
      const record = this.store.get(this.identity.did, remoteDid);
      if (!record || record.direction !== 'bidirectional') {
-       logger.warn(`[RM:sendConfidential] FAIL: no bidirectional relationship with ${didShort}...`);
+       logger.warn(`[RM:sendConfidential] FAIL: no bidirectional relationship with ${didShort}`);
        throw new Error(
-         `RelationshipManager.sendConfidentialMessage: no bidirectional relationship with ${didShort}...`,
-       );
-     }
-     if (!record.remoteX25519Key) {
-       logger.warn(`[RM:sendConfidential] FAIL: no remoteX25519Key for ${didShort}...`);
-       throw new Error(
-         `RelationshipManager.sendConfidentialMessage: no remoteX25519Key stored for ${didShort}...`,
+         `RelationshipManager.sendConfidentialMessage: no bidirectional relationship with ${didShort}`,
        );
      }
 
-     // Encrypt the body. The KEM is chosen by what the PEER publishes: the
-     // MLKEM768-X25519 hybrid when the peer's DID document carries `#key-kem`
-     // (post-quantum key agreement), otherwise classical DHKEM(X25519).
-     const aad = encodeAad(this.identity.did, record.remoteDid);
-     const { enc, ciphertext } = record.remoteHybridKemKey
-       ? await hpkeHybridSeal(record.remoteHybridKemKey, body, TSP_HPKE_INFO, aad)
-       : await hpkeBaseSeal(
-           await importHpkePublicKey(record.remoteX25519Key!),
-           body,
-           TSP_HPKE_INFO,
-           aad,
-         );
-     logger.info(
-       `[RM:sendConfidential] → ${remoteDid.slice(0, 12)}… sealed with the ` +
-       `${record.remoteHybridKemKey ? 'MLKEM768-X25519 hybrid' : 'DHKEM(X25519) classical'} KEM (enc=${enc.length}B)`,
-     );
+     // The KEM follows the RECIPIENT's published key type: hybrid when it
+     // publishes `#key-kem`, DHKEM(X25519) otherwise.
+     const seal = record.remoteHybridKemKey
+       ? { recipientKemKey: record.remoteHybridKemKey }
+       : record.remoteX25519Key
+         ? { recipientAgreementKey: record.remoteX25519Key }
+         : undefined;
+     if (!seal) {
+       logger.warn(`[RM:sendConfidential] FAIL: peer ${didShort} publishes no encryption key`);
+       throw new Error(
+         `RelationshipManager.sendConfidentialMessage: ${didShort} publishes no encryption key — ` +
+         `send signed-only instead`,
+       );
+     }
 
-     const sealed = tspSeal({
-       vidSender: this.identity.did,
-       vidReceiver: record.remoteDid,
-       payload: { type: 'TSP_GEN_CONFIDENTIAL', enc, ciphertext },
+     const sealed = await tspSeal({
+       vidSender: this.wireVidFor(this.contactVid, true),
+       vidReceiver: this.wireVidFor(record.remoteDid, true),
+       payload: { type: 'TSP_GEN', body },
        signingSecretKey: this.identity.signingKeyPair.secretKey,
+       seal,
      });
+
+     logger.info(
+       `[RM:sendConfidential] → ${didShort} sealed with the ` +
+       `${record.remoteHybridKemKey ? 'MLKEM768-X25519 hybrid' : 'DHKEM(X25519) classical'} KEM`,
+     );
 
      await this.sendDirect(record, sealed);
    }
@@ -834,24 +966,27 @@ export class RelationshipManager {
       body: Uint8Array,
       onStatus?: (message: string) => void,
     ): Promise<void> {
-      const didShort = remoteDid.slice(0, 12);
+      const didShort = shortVid(remoteDid);
 
       const record = this.store.get(this.identity.did, remoteDid);
       if (!record || record.direction !== 'bidirectional') {
-        const err = `RelationshipManager.sendMessage: no bidirectional relationship with ${didShort}...`;
+        const err = `RelationshipManager.sendMessage: no bidirectional relationship with ${didShort}`;
         logger.warn(`[RM:sendMessage] FAIL: ${err}`);
         throw new Error(err);
       }
 
-      const sealed = tspSeal({
-        vidSender: this.identity.did,
-        vidReceiver: record.remoteDid,
+      // Signed-only: the payload travels in the clear under the same -Z## framing
+      // a confidential payload has once decrypted. Its sender field is the NULL
+      // VID, which a TSP 1.0 receiver accepts for a non-confidential payload.
+      const sealed = await tspSeal({
+        vidSender: this.wireVidFor(this.contactVid, true),
+        vidReceiver: this.wireVidFor(record.remoteDid, true),
         payload: { type: 'TSP_GEN', body },
         signingSecretKey: this.identity.signingKeyPair.secretKey,
       });
       logger.info(
         `[RM:sendMessage] signing pubKey=${Buffer.from(this.identity.signingKeyPair.publicKey).toString('hex')} ` +
-        `localDid=${this.identity.did.slice(0, 24)}... → ${didShort}...`,
+        `localDid=${shortVid(this.identity.did)} → ${didShort}`,
       );
 
       onStatus?.(`Sending to ${didShort}... (${body.length} bytes)`);
@@ -994,34 +1129,26 @@ export class RelationshipManager {
    * @param message      Raw CESR-encoded TSP message bytes
    * @param vidSender    CESR-encoded sender VID (from peekPayloadType)
    */
-  private async processGen(message: Uint8Array, vidSender: Vid, fromAddr?: TransportAddress): Promise<void> {
-    // Look up the relationship record for the sender. The record is keyed by
-    // the peer's real DID (strict OOBI); the ephemeral VID resolves onto it via
-    // the keys table (lookupByVid in `get`).
-    const record = this.store.get(this.identity.did, vidSender);
+  private async processGen(
+    envelope: TspEnvelope,
+    fromAddr?: TransportAddress,
+    canonicalDid?: string,
+  ): Promise<void> {
+    const vidSender = envelope.vidSender;
+    const remoteDid = canonicalDid ?? vidSender;
+
+    // Step 1 of the receiver procedure: the (sender, receiver) pair must match a
+    // relationship. `vidReceiver` was already proven to name this endpoint before
+    // verification, so the remaining check is that we hold a relationship.
+    const record = this.store.get(this.identity.did, remoteDid);
     if (!record || record.direction !== 'bidirectional') {
       logger.warn(
-        `[RelationshipManager] processGen: no bidirectional relationship for ${vidSender.slice(0, 12)}...`,
+        `[RelationshipManager] processGen: no bidirectional relationship for ${shortVid(vidSender)}`,
       );
-      return;
-    }
-    if (!record.remoteEd25519Key) {
-      logger.warn(
-      );
-      return;
-    }
-
-    // Verify the signature using the stored remoteEd25519Key.
-    let envelope: ReturnType<typeof tspOpen>;
-    try {
-      envelope = tspOpen({ message, senderPublicKey: record.remoteEd25519Key });
-    } catch (err) {
       return;
     }
 
     // Update the stored transport address if the sender's fromAddr has changed.
-    // This handles the case where a peer restarts and gets a new port/multiaddr.
-    // We only update if fromAddr has a peerId that matches the stored record.
     if (fromAddr && fromAddr.peerId && fromAddr.peerId === record.remoteTransport?.peerId) {
       const storedAddrs = record.remoteTransport?.multiaddrs ?? [];
       const newAddrs = fromAddr.multiaddrs ?? [];
@@ -1032,76 +1159,45 @@ export class RelationshipManager {
       }
     }
 
-    // Self-heal the remote's endpoint even when there is no new handshake: a
-    // TSP_GEN message arrives from the peer's LIVE node key. If it differs
-    // from the stored endpoint, the peer re-keyed on restart — record the
-    // live peer so future dials reach it.
     if (fromAddr?.peerId && fromAddr.peerId !== record.remoteTransport?.peerId) {
       this.store.recordEndpointForRemote(this.identity.did, record.remoteDid, fromAddr.peerId);
     }
 
     if (envelope.payload.type === 'TSP_GEN') {
-      this.genMessageHandler?.(vidSender, envelope.payload.body, false);
+      // Report the CANONICAL (long-form) DID, not whatever form the peer chose to
+      // name itself by on the wire: every record lookup above this layer is keyed
+      // by the canonical DID, so the short form must not leak upwards.
+      this.genMessageHandler?.(remoteDid, envelope.payload.body, envelope.confidential);
       return;
     }
 
-    if (envelope.payload.type === 'TSP_GEN_CONFIDENTIAL') {
-      // Both sides follow the same rule — hybrid iff the SENDER publishes
-      // `#key-kem` — but a relationship record can be stale, so the shared
-      // openConfidentialBody() tries the expected KEM first and falls back to
-      // the other, choosing the SPLIT and the KEM together. The AEAD tag
-      // authenticates, so at most one attempt can produce a valid plaintext.
-      const expectHybrid = !!record.remoteHybridKemKey;
-      const opened = await openConfidentialBody({
-        message,
-        senderPublicKey: record.remoteEd25519Key,
-        vidSender: envelope.vidSender,
-        vidReceiver: envelope.vidReceiver,
-        agreementKeyPair: this.identity.agreementKeyPair,
-        hybridKemKeyPair: this.identity.hybridKemKeyPair,
-        expectHybrid,
-      });
-      if (!opened) {
-        logger.warn(
-          `[RM:processGen] could not decrypt a confidential message from ${vidSender.slice(0, 12)}… ` +
-          `with either KEM (peer publishes #key-kem: ${expectHybrid})`,
-        );
-        return;
-      }
-      if (opened.mismatch) {
-        logger.warn(
-          `[RM:processGen] confidential message from ${vidSender.slice(0, 12)}… opened with the ${opened.used} ` +
-          `KEM although ${expectHybrid ? 'hybrid' : 'classical'} was expected — the stored peer keys ` +
-          `are stale; they are re-read on the next handshake`,
-        );
-      }
-      this.genMessageHandler?.(vidSender, opened.plaintext, true);
+    if (envelope.payload.type === 'TSP_CTL') {
+      logger.info(
+        `[RM:processGen] TSP_CTL from ${shortVid(vidSender)} (${envelope.payload.body.length} bytes) — no control handler registered, ignoring`,
+      );
       return;
     }
 
-    // Should not happen — peekPayloadType already confirmed TSP_GEN.
-    logger.warn('[RelationshipManager] processGen: unexpected payload type after tspOpen');
+    logger.warn('[RelationshipManager] processGen: unexpected payload type after open');
   }
+
 
   // ---------------------------------------------------------------------------
   // Internal: processRfa
   // ---------------------------------------------------------------------------
   private async processRfa(
-    vidSender: Vid,
-    payload: TspRfaPayload,
+    envelope: TspEnvelope,
+    resolved: { did: string; document: DidDocument },
     fromAddr: TransportAddress,
-    senderDidDocument: DidDocument,
-    /** Receiver VID from the signature-verified envelope (for the addressee check). */
-    receiverVid: Vid | null,
+    canonicalDid: string,
   ): Promise<void> {
-    // The RFI carries the responder's real DID; key the record by it.
-    const realDid = senderDidDocument.id!;
+    const vidSender = envelope.vidSender;
+    const payload = envelope.payload as TspRfaPayload;
 
     // Look up the outbound-pending record to verify the digest matches.
-    // The DID-carrying OOBI already keyed the stub by the real DID.
-    const existing = this.store.get(this.identity.did, realDid);
+    const existing = this.store.get(this.identity.did, canonicalDid);
     if (!existing) {
-      ceremonyTrace.error('processRfa', `no relationship record for ${realDid.slice(0, 12)}...`);
+      ceremonyTrace.error('processRfa', `no relationship record for ${shortVid(canonicalDid)}`);
       return;
     }
     if (!existing.rfiDigest) {
@@ -1110,49 +1206,45 @@ export class RelationshipManager {
     }
 
     // Verify BOTH digests: the echoed request digest must be the RFI we sent, and
-    // the Reply_Digest must be the self-addressing digest of this accept
-    // (spec 7.2.1). Shared with the utility server's responder — the two copies
-    // had diverged (the server verified neither), which is how a bad accept could
-    // establish a relationship without complaint.
+    // the Reply_Digest must be the self-addressing digest of this accept.
     const rfaCheck = verifyRfaDigests({
       vidSender,
-      localDid: this.identity.did,
+      localDid: envelope.vidReceiver!,
+      payloadVidSender: envelope.payloadVidSender,
       digest: payload.digest,
       replyDigest: payload.replyDigest,
-      expectedRfiDigest: existing.rfiDigest,
-      receiverVid,
+      expectedRfiDigest: { code: existing.rfiDigestCode, bytes: existing.rfiDigest },
     });
     if (!rfaCheck.ok) {
       logger.error(
         `[RM:processRfa] REJECT ${rfaCheck.reason} (${rfaCheck.detail}) ` +
-        `from=${vidSender.slice(0, 24)}... — accept ignored, relationship NOT established`,
+        `from=${shortVid(vidSender)} — accept ignored, relationship NOT established`,
       );
       ceremonyTrace.error('processRfa', rfaCheck.reason);
       return;
     }
 
-    // Store the responder's DID document (arrives in the RFA payload).
-    // This populates the keys table with the responder's Ed25519/X25519
-    // public keys so that future TSP_GEN signature verification works.
-    this.store.storeRemoteDidDocument(this.identity.did, realDid, senderDidDocument);
+    // Store the responder's DID document (resolved above). This populates the
+    // keys table with its Ed25519/X25519 keys so future signature verification
+    // works without resolving again.
+    this.store.storeRemoteDidDocument(this.identity.did, canonicalDid, resolved.document);
 
-    // Self-heal the responder's endpoint from the live fromAddr (see processRfi).
+    // Self-heal the responder's endpoint from the live fromAddr.
     if (fromAddr?.peerId) {
-      this.store.recordEndpointForRemote(this.identity.did, realDid, fromAddr.peerId);
+      this.store.recordEndpointForRemote(this.identity.did, canonicalDid, fromAddr.peerId);
     }
 
-    // Update the record to bidirectional.
     this.store.confirmBidirectional({
       localDid: this.identity.did,
-      remoteDid: realDid,
+      remoteDid: canonicalDid,
       remoteTransport: fromAddr,
-      rfaReplyDigest: payload.replyDigest!,
+      rfaReplyDigest: payload.replyDigest!.bytes,
     });
 
-    // Notify upper layer (BaseAgent) that a bidirectional relationship was formed.
     ceremonyTrace.bidirectional({ remoteDid: vidSender });
-    this.onBidirectional?.(vidSender);
+    this.onBidirectional?.(canonicalDid);
   }
+
 
   // ---------------------------------------------------------------------------
   // Internal: decline an invite / handle a declined invite (TSP XRFD)
@@ -1168,77 +1260,120 @@ export class RelationshipManager {
    */
   private async declineInvite(
     remoteDid: Vid,
-    declinedDigest: Uint8Array | undefined,
+    declinedDigest: TspDigest | undefined,
     toAddr: TransportAddress,
+    seal?: TspSealTarget,
   ): Promise<void> {
     if (!declinedDigest) return;
+    await this.sendRfd(remoteDid, declinedDigest, toAddr, seal, 'decline');
+  }
+
+  /** Send one `XRFD`: a decline of an invite, or the echo of a cancellation. */
+  private async sendRfd(
+    remoteDid: Vid,
+    digest: TspDigest,
+    toAddr: TransportAddress,
+    seal: TspSealTarget | undefined,
+    why: 'decline' | 'cancel-echo',
+  ): Promise<void> {
     try {
-      const sealed = tspSeal({
-        vidSender: this.identity.did,
+      const sealed = await tspSeal({
+        vidSender: this.contactVid,
         vidReceiver: remoteDid,
-        payload: { type: 'TSP_RFD', digest: declinedDigest },
+        payload: { type: 'TSP_RFD', digest },
         signingSecretKey: this.identity.signingKeyPair.secretKey,
+        seal,
       });
       await this.transport.send(sealed, toAddr);
-      logger.info(`[RM:declineInvite] → XRFD sent to ${remoteDid.slice(0, 24)}... (declined=${Buffer.from(declinedDigest.subarray(0, 8)).toString('hex')})`);
+      logger.info(
+        `[RM:sendRfd] → XRFD (${why}) sent to ${shortVid(remoteDid)} ` +
+        `(digest=${Buffer.from(digest.bytes.subarray(0, 8)).toString('hex')})`,
+      );
     } catch (err) {
-      logger.warn(`[RM:declineInvite] failed to send XRFD: ${(err as Error)?.message ?? err}`);
+      logger.warn(`[RM:sendRfd] failed to send XRFD: ${(err as Error)?.message ?? err}`);
     }
   }
 
   /**
-   * Handle an inbound decline (`XRFD`): the peer refused our invite.
+   * Handle an inbound `XRFD` (§7.6).
    *
-   * Marks the relationship `rejected` so pollers (`TspBridge.waitForBidirectional`,
-   * the ceremony driver) fail fast with a real reason instead of running out a
-   * 30 s timeout, and logs the correlated digest so the initiator can match it to
-   * the RFI it sent.
+   * The signature has already been verified and the payload decrypted by the
+   * caller, so the only remaining question is WHAT it cancels:
    *
-   * Signature verification is best-effort: the peer's key is normally already on
-   * the outbound record, but a decline can legitimately arrive before any
-   * relationship row exists, and an unverified decline can only cause a *false
-   * negative* (giving up on an invite), which is logged as such.
+   *  - a Digest equal to our Reply_Digest, on an established relationship ⇒ the
+   *    peer is cancelling: echo once, then drop the row;
+   *  - a Digest equal to our RFI Digest ⇒ either our invite was declined (still
+   *    pending) or the peer is cancelling: reject / drop accordingly;
+   *  - anything else ⇒ ignore. Acting on an unmatched digest would let any peer
+   *    that can sign a message cancel an arbitrary relationship.
    */
   private async processRfd(
-    vidSender: Vid,
-    message: Uint8Array,
+    envelope: TspEnvelope,
+    resolved: { did: string; document: DidDocument },
     fromAddr: TransportAddress,
+    canonicalDid: string,
   ): Promise<void> {
-    const record = this.store.get(this.identity.did, vidSender);
+    const vidSender = envelope.vidSender;
+    const payload = envelope.payload as { digest: TspDigest };
+    const record = this.store.get(this.identity.did, canonicalDid);
 
-    let declinedDigest: Uint8Array | undefined;
-    try {
-      declinedDigest = peekEnvelope(message).digest;
-    } catch {
-      /* structure already validated by the caller */
+    if (!record) {
+      logger.info(
+        `[RM:processRfd] ignoring XRFD from ${shortVid(vidSender)}: no relationship on record ` +
+        `(this is the expected echo after our own cancellation)`,
+      );
+      return;
     }
 
-    const matchesOurRfi = !!declinedDigest && !!record?.rfiDigest &&
-      uint8ArrayEqual(declinedDigest, record.rfiDigest);
+    const outcome = classifyRfd({
+      digest: payload.digest,
+      rfiDigest: record.rfiDigest
+        ? { code: record.rfiDigestCode, bytes: record.rfiDigest }
+        : undefined,
+      replyDigest: record.rfaReplyDigest
+        ? { code: 'I', bytes: record.rfaReplyDigest }
+        : undefined,
+    });
 
-    let authenticated = 'unverified';
-    if (record?.remoteEd25519Key) {
-      try {
-        tspOpen({ message, senderPublicKey: record.remoteEd25519Key });
-        authenticated = 'verified';
-      } catch (err) {
-        logger.error(
-          `[RM:processRfd] ignoring XRFD from ${vidSender.slice(0, 24)}...: ` +
-          `signature verification failed (${(err as Error)?.message ?? err})`,
-        );
-        return;
-      }
+    const digestHex = Buffer.from(payload.digest.bytes.subarray(0, 8)).toString('hex');
+
+    if (outcome === 'none') {
+      logger.error(
+        `[RM:processRfd] ignoring XRFD from ${shortVid(vidSender)}: digest ${digestHex} matches ` +
+        `neither the Digest nor the Reply_Digest of the relationship`,
+      );
+      return;
     }
 
-    const rejected = this.store.markRejected(this.identity.did, vidSender);
+    if (outcome === 'decline' && record.direction === 'outbound') {
+      const rejected = this.store.markRejected(this.identity.did, canonicalDid);
+      logger.error(
+        `[RM:processRfd] peer DECLINED our invite from=${shortVid(vidSender)} digest=${digestHex} ` +
+        `statusRejected=${rejected} — the reason is in the PEER's log ([RM:processRfi] REJECT …)`,
+      );
+      ceremonyTrace.error('processRfd', 'invite declined by peer');
+      return;
+    }
+
+    // A cancellation of an established (or pending-inbound) relationship.
+    if (record.direction === 'bidirectional') {
+      // Reply FIRST (while we still hold the row), then remove it. The peer
+      // removed its own row when it sent the cancellation, so our echo finds no
+      // record there and cannot ping-pong.
+      await this.sendRfd(
+        vidSender,
+        payload.digest,
+        fromAddr,
+        this.sealTargetFor(resolved.document),
+        'cancel-echo',
+      );
+    }
+
+    this.store.deleteRecord(this.identity.did, canonicalDid);
     logger.error(
-      `[RM:processRfd] peer DECLINED our invite (${authenticated}) from=${vidSender.slice(0, 24)}... ` +
-      `fromPeerId=${fromAddr.peerId?.slice(0, 12) ?? 'none'} ` +
-      `declined=${declinedDigest ? Buffer.from(declinedDigest.subarray(0, 8)).toString('hex') : 'none'} ` +
-      `matchesOurRfi=${matchesOurRfi} statusRejected=${rejected} — ` +
-      `the reason is in the PEER's log (look for [RM:processRfi] REJECT / REJECT rfi_digest_mismatch)`,
+      `[RM:processRfd] relationship with ${shortVid(vidSender)} CANCELLED by the peer (digest=${digestHex})`,
     );
-    ceremonyTrace.error('processRfd', 'invite declined by peer');
+    ceremonyTrace.error('processRfd', 'relationship cancelled by peer');
   }
 }
 
@@ -1249,29 +1384,40 @@ export class RelationshipManager {
 /**
  * Build and sign a TSP_RFI message.
  *
- * @returns { sealed: Uint8Array, digest: Uint8Array }
- *   sealed = the CESR-encoded TSP message bytes
- *   digest = the self-addressing digest of the RFI payload (for storage + RFA matching)
+ * The invite is sealed whenever the peer's published document carries an
+ * encryption key — including on first contact, because the OOBI's DID is the
+ * peer's long form and embeds that key.
+ *
+ * @returns sealed = the CESR-encoded TSP message bytes;
+ *          digest = the invite's self-addressing digest (stored for RFA matching)
  */
-function buildRfi(params: {
-  localDid: Vid;
-  remoteDid: Vid;
-  localDidDocument: DidDocument;
+async function buildRfi(params: {
+  localWireVid: Vid;
+  remoteWireVid: Vid;
+  seal: TspSealTarget | undefined;
   signingSecretKey: Uint8Array;
-}): { sealed: Uint8Array; digest: Uint8Array } {
-  const { localDid, remoteDid, localDidDocument, signingSecretKey } = params;
+}): Promise<{ sealed: Uint8Array; digest: TspDigest }> {
+  const { localWireVid, remoteWireVid, seal, signingSecretKey } = params;
 
   // 16-byte (128-bit) random nonce.
   const nonce = crypto.getRandomValues(new Uint8Array(16));
 
-  // Self-addressing digest (spec 7.2.1): derived over the envelope + payload.
-  const digest = computeSaidDigest('RFI', localDid, remoteDid, { nonce });
+  // The digest covers the payload's own sender field, which is the real sender
+  // for a confidential invite and the NULL VID otherwise (§7.2.1).
+  const digest = computeSaidDigest({
+    kind: 'RFI',
+    vidSender: localWireVid,
+    vidReceiver: remoteWireVid,
+    payloadVidSender: seal ? localWireVid : null,
+    nonce,
+  });
 
-  const sealed = tspSeal({
-    vidSender: localDid,
-    vidReceiver: remoteDid,
-    payload: { type: 'TSP_RFI', nonce, didDocument: localDidDocument },
+  const sealed = await tspSeal({
+    vidSender: localWireVid,
+    vidReceiver: remoteWireVid,
+    payload: { type: 'TSP_RFI', nonce, digest },
     signingSecretKey,
+    seal,
   });
 
   return { sealed, digest };
@@ -1280,39 +1426,49 @@ function buildRfi(params: {
 /**
  * Build and sign a TSP_RFA message.
  *
- * @returns { sealed: Uint8Array, replyDigest: Uint8Array }
+ * @returns sealed = the CESR-encoded TSP message bytes;
+ *          replyDigest = this accept's own self-addressing digest
  */
-function buildRfa(params: {
-  localDid: Vid;
-  remoteDid: Vid;
-  localDidDocument: DidDocument;
-  rfiDigest: Uint8Array;
+async function buildRfa(params: {
+  localWireVid: Vid;
+  remoteWireVid: Vid;
+  rfiDigest: TspDigest;
+  seal: TspSealTarget | undefined;
   signingSecretKey: Uint8Array;
-}): { sealed: Uint8Array; replyDigest: Uint8Array } {
-  const { localDid, remoteDid, localDidDocument, rfiDigest, signingSecretKey } = params;
+}): Promise<{ sealed: Uint8Array; replyDigest: TspDigest }> {
+  const { localWireVid, remoteWireVid, rfiDigest, seal, signingSecretKey } = params;
 
-  // Self-addressing digest (spec 7.2.1): derived over the envelope + payload.
-  const replyDigest = computeSaidDigest('RFA', localDid, remoteDid, { requestDigest: rfiDigest });
+  const replyDigest = computeSaidDigest({
+    kind: 'RFA',
+    vidSender: localWireVid,
+    vidReceiver: remoteWireVid,
+    payloadVidSender: seal ? localWireVid : null,
+    requestDigest: rfiDigest,
+  });
 
-  const sealed = tspSeal({
-    vidSender: localDid,
-    vidReceiver: remoteDid,
-    payload: { type: 'TSP_RFA', digest: rfiDigest, didDocument: localDidDocument },
+  const sealed = await tspSeal({
+    vidSender: localWireVid,
+    vidReceiver: remoteWireVid,
+    payload: { type: 'TSP_RFA', digest: rfiDigest, replyDigest },
     signingSecretKey,
+    seal,
   });
 
   return { sealed, replyDigest };
 }
 
-
 // ---------------------------------------------------------------------------
-// Internal helpers: Uint8Array equality
+// Internal helpers
 // ---------------------------------------------------------------------------
 
-function uint8ArrayEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
+/** The DID method a DID string belongs to, as this codebase names them. */
+function methodOf(did: string): string {
+  return did.startsWith('did:scid:vh:') ? 'did:scid:vh' : 'did:peer:4';
 }
+
+/** Short, log-safe rendering of a VID. */
+function shortVid(vid: Vid | null | undefined): string {
+  if (!vid) return 'none';
+  return vid.length > 32 ? `${vid.slice(0, 32)}…` : vid;
+}
+

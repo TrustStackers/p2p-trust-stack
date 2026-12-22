@@ -1,0 +1,67 @@
+{
+  "source": "https://raw.githubusercontent.com/trustoverip/tswg-tsp-specification/ccda6b3/spec/spec.md",
+  "tspVersion": "1.0",
+  "versionString": "YTSP-BAA",
+  "identifiers": {
+    "alice": {
+      "id": "did:peer:4zQmUL61Nc1F7ioiKxHNqwnJXX4srhFsKKPo6TrCmhM3dfpq",
+      "longForm": "did:peer:4zQmUL61Nc1F7ioiKxHNqwnJXX4srhFsKKPo6TrCmhM3dfpq:z25NRJMKpQKwnUm6k9FbTSp1eqANorDtFimHW9nGdLSgAbN1UhsQANFAnhij8VXrrwnDDG5Rb7HGrYpBGZRy3EbgmxirqJi3WuNfiajavps6kAfnvk9ykxGqcxH4u7P2TJohfbvigGMTMGxAhqkU4JDkWYi1sBp266n8tzTzD3DfRUAMspuGDnE6KM7r55U1tmXkDtRRWy97BFdh9HKfA3CPhA3gFdwRRV45CP1kGiaYU2rfwYAncrd1vfsAsZS8CoqbDWBgm7wGQNBXkjE8SuhKA8zv64cwpvbjJZioW7tx6Jo986sMDshig678dSR8whhc1zq4ZeaeDzGB6SbUZrpXXpd4aHy5AQQF7fwmStceXXEsNa4zL8xAhTszp2yFhLF399Q83hTdka8gUWyyQ26LUFDXCUivSfPxFRyUZZEQEK54sZZFP44MQoC4dDRrDqd2tyKMjTkdxVTg1Tvk1k9CNRUoHzdrboeESKmmdN39Ms3xRCVTN7cU6qGFW7Uz9xqhCinaKpzgRLp6ZSvmX4NcCTbruQeb3vMvHvJLCkMghQp",
+      "sigKeyType": "Ed25519",
+      "pkS": "b5DCBaChqWVVGJOsGWcKuKti0SKfm53pTfOwuj-hm9g",
+      "skS": "MqiUK5zsViOi9QxQlyMXvPdraQghVOASyFiAvlFXp4U",
+      "encKeyType": "X25519",
+      "pkE": "4ZKJH0k2hjrBnFa83B8ZWx2dQYjQmbnc2nJW6urQSWg",
+      "skE": "0G2OObWQl0Nz9fR8LyBvzVGVLezU3wu5Y7payTJY2BE"
+    },
+    "bob": {
+      "id": "did:peer:4zQmZmCAsG7j1ewTjXjtddwujik33CE2cMbYSPagpMiYnt1A",
+      "longForm": "did:peer:4zQmZmCAsG7j1ewTjXjtddwujik33CE2cMbYSPagpMiYnt1A:z25NRJMKpQKwnUm6k9FbTSp1eqANorDtFimHW9nGdLSgAbN1UhsQANFAnhij8VXrrwnDDG5Rb7HGrYpBGZRy3EbgmxirqJi3WuNfiajavps6kAfnvk9ykxGqcxH4u7P2TJohfbvigGMTMGxAhqkU4JDkWYi1sBp266n8tzTzD3DfRUDuzmWt547vK52UYFjqvYuqeZke48ht1Tn7veKyU9an3DBDEK5iNnMZuTwssYn9WboW5tdbdA3dyKiqwbBwrTUQsaAbpAaMzKCsFouHetYm3r6ft4Ewh5F6sQeWtVzScGmrWr2M9rcyLyRC4nC711Sfh3q6tNeb393SqeLs1uMVD3AJ7mLMWGmaYSuMBewWRcaJZdEiDe4NjZa12WSuZ9hZ9UYigEMByhwiT8WVsgiNEjFwcQLdofowERUKhYYNv1sgDfZ4K7MGRtdkJw3eZRbP1T9NPwyDsiBycnKipqn4MfcnDMWVMSsiQCg1xprkVvtgtgjhYkG1A7w9UGk5497ytKuFMpzwJbu8cAxLqTFZ1phe8cft61Euqj1eoCQ1X5E",
+      "sigKeyType": "Ed25519",
+      "pkS": "-ezxE2yQV7bti34Ofz1Cgy_Ykf3_t6ob2zc4evBKZS4",
+      "skS": "8sDXUkHnFe7exy1sGdCZl9kQQb-Xz-wuMBcGKXkVetw",
+      "encKeyType": "X25519",
+      "pkE": "c2fBIIJWZgJFNKZ0SS7k63Q_73kW1nnwaAf2vIb-mGA",
+      "skE": "j952DlpES4WEaSrY72PZwOi1j035m9iFxsZh_OKfcOE"
+    }
+  },
+  "vectors": {
+    "direct-signed-only": {
+      "sender": "alice",
+      "receiver": "bob",
+      "message": "-EA3YTSP-BAA4BATZGlkOnBlZXI6NHpRbVVMNjFOYzFGN2lvaUt4SE5xd25KWFg0c3JoRnNLS1BvNlRyQ21oTTNkZnBx4BATZGlkOnBlZXI6NHpRbVptQ0FzRzdqMWV3VGpYanRkZHd1amlrMzNDRTJjTWJZU1BhZ3BNaVludDFB-ZAMXSCS4BAA4BAA-AAI5BAHAHB1YmxpYyBhbm5vdW5jZW1lbnQh-CAX-KAWBAAOGxn5_YhGpaJYlO5dvRoVDvXvkoXs8MXJu8zyqP13dxaFGADFYq4BRCC-2msX8RqIconwwPGbWFJraQ92RFwO",
+      "payload": "-ZAMXSCS4BAA4BAA-AAI5BAHAHB1YmxpYyBhbm5vdW5jZW1lbnQh"
+    },
+    "direct-hpke-base": {
+      "sender": "alice",
+      "receiver": "bob",
+      "ikmE": "zmfPZS31ZecVid-0CvG0x7YPwxkwy_8TLqggDcwUDJg",
+      "pkEm": "1T4oA1pSbehBiIwnoXFGA24kgHowT34VdE95wF9qjSs",
+      "message": "-EBYYTSP-BAA4BATZGlkOnBlZXI6NHpRbVVMNjFOYzFGN2lvaUt4SE5xd25KWFg0c3JoRnNLS1BvNlRyQ21oTTNkZnBx4BATZGlkOnBlZXI6NHpRbVptQ0FzRzdqMWV3VGpYanRkZHd1amlrMzNDRTJjTWJZU1BhZ3BNaVludDFB4FAt1T4oA1pSbehBiIwnoXFGA24kgHowT34VdE95wF9qjStBspw4fIkbu9GOQVW07qbNMjem9i6wNJXO6NhuEfPo-jSM2IP6iUTRBAoc96gQHCDKDVyMkTQdM7jaXZx9VD0D6c-dxuJXe4-KNZaQ4MMAYaGCpFQ-B5wfHmsk14WV1x_gDULqviid-CAX-KAWBACcDk1sZY8TSif4hGKZ6IMsQllDLVoEzTuLH3hwyOFjEIV5hyscSeYZd_hfMo7O2SPmhjCw03xBh0qf6ZtLilIO",
+      "payload": "-ZAcXSCS4BATZGlkOnBlZXI6NHpRbVVMNjFOYzFGN2lvaUt4SE5xd25KWFg0c3JoRnNLS1BvNlRyQ21oTTNkZnBx4BAA-AAF5BAEAGhlbGxvIHdvcmxk"
+    },
+    "control-rfi-direct": {
+      "sender": "alice",
+      "receiver": "bob",
+      "ikmE": "ew2j30RF7AyIl6ompEoE-0acQb8yg_Iyk303CTx8HJ8",
+      "pkEm": "U9I24IIKCz-mPGP1IZcfMZohp_eBlv-BBlfLm7vbUWk",
+      "message": "-EBlYTSP-BAA4BATZGlkOnBlZXI6NHpRbVVMNjFOYzFGN2lvaUt4SE5xd25KWFg0c3JoRnNLS1BvNlRyQ21oTTNkZnBx4BATZGlkOnBlZXI6NHpRbVptQ0FzRzdqMWV3VGpYanRkZHd1amlrMzNDRTJjTWJZU1BhZ3BNaVludDFB4FA6U9I24IIKCz-mPGP1IZcfMZohp_eBlv-BBlfLm7vbUWlcL1Bm6RzNgHXE7bpj5WVH5x53A3FX121-2mcZnuPxzZW25Kly2LfpfINIiqkoCZX2I3jF3r2W_0iEVD86cJ5qb6OfAWbXv9NkPtlY2qqu5kEwGGswgTFwm9MLPfYbSoFeex40HyZ2SFTKX_Lsb1D9JFMnkitf1T2x7pWbLWwH7-zEu5IYHrjBRNs0kQ3J-CAX-KAWBAAJOX_3pC4PhLp8iUX8d6OA0g5NjZyif5THck1Ip2ihku1V5bpKIWk7Cc5ljW3lPyQll0G_F7luI-mmrzZRG2YB",
+      "payload": "-ZApXRFI4BATZGlkOnBlZXI6NHpRbVVMNjFOYzFGN2lvaUt4SE5xd25KWFg0c3JoRnNLS1BvNlRyQ21oTTNkZnBxINce082jnb_QpUKx6O0LU8JgGHzLjbq2w1zT6LDreHfL0AARERERERERERERERERERER-JAA-JAA4BAA"
+    },
+    "control-rfa-direct": {
+      "sender": "bob",
+      "receiver": "alice",
+      "ikmE": "vU7UpVjzd8nDZDHJ1NKaDdwEzUDHI7PRmK1Udx160J4",
+      "pkEm": "qVZSTmoBq-jrBX8d1pa40Yk5J28FT14vIHOh8-GN6VU",
+      "message": "-EBoYTSP-BAA4BATZGlkOnBlZXI6NHpRbVptQ0FzRzdqMWV3VGpYanRkZHd1amlrMzNDRTJjTWJZU1BhZ3BNaVludDFB4BATZGlkOnBlZXI6NHpRbVVMNjFOYzFGN2lvaUt4SE5xd25KWFg0c3JoRnNLS1BvNlRyQ21oTTNkZnBx4FA9qVZSTmoBq-jrBX8d1pa40Yk5J28FT14vIHOh8-GN6VXzL2BMQNnLb77kc6VLtFoSpTIpC7rkZe6gss50E2Wx5PnKFn5SQzvUAOQrGoxeDCj89WAJEyu2jXJX-q_rFWPyFqv4YMXimtz9rhT3iUk01bLVhWtdW8LBFs_dUx38BYhn5Fdbif-SpSAtfaDYf3_pyZydt52m13WlhfKH8fBS4TzIyiJCjHueTV2eiF3NzC6ULxA7arRz-CAX-KAWBACJdltbnwRnZaCm9IgwOaEiZJIEuAuWJMpot0oAOeIsk9x6xf4Zda7VzDmlVqqdQ6WJBRhuiyzNIiYswfohjokL",
+      "payload": "-ZAsXRFA4BATZGlkOnBlZXI6NHpRbVptQ0FzRzdqMWV3VGpYanRkZHd1amlrMzNDRTJjTWJZU1BhZ3BNaVludDFBINce082jnb_QpUKx6O0LU8JgGHzLjbq2w1zT6LDreHfLIALaOO20VPlQYNeyfXABltdTgVzuabrHeE4JmsBTmKZs4BAA"
+    },
+    "control-rfd": {
+      "sender": "alice",
+      "receiver": "bob",
+      "ikmE": "16WX82PmX4bBjabLDE16md_SNXRJfNa0xPn5_fp6GVE",
+      "pkEm": "OLoHxJkegv3Q68EgUa1HPL_ELnoSkq5XE30aiOOC604",
+      "message": "-EBdYTSP-BAA4BATZGlkOnBlZXI6NHpRbVVMNjFOYzFGN2lvaUt4SE5xd25KWFg0c3JoRnNLS1BvNlRyQ21oTTNkZnBx4BATZGlkOnBlZXI6NHpRbVptQ0FzRzdqMWV3VGpYanRkZHd1amlrMzNDRTJjTWJZU1BhZ3BNaVludDFB4FAyOLoHxJkegv3Q68EgUa1HPL_ELnoSkq5XE30aiOOC606B3DJYEcvuD5fHgabSzDmLQHCXOjs4Scd3wXTu5EnFh6Qazu7-sFFOFDTmBY2TzYwEJaMmVqzxpwo2CwnXOrT25jMOoZIV5Y7rSJJnw2WiYHzEzRReA1Uyka8ZUY5vXpiMAB4ltQ0uNnweaX9LdSlA6bNmZZHE-CAX-KAWBABNwBSh-lRnUTzdNvYvY875KhmJrJjk7K2KUBCKj7V3E_haKu4EgJC_CwC00peg4kgUpuhkI_cXABesAoKDytAA",
+      "payload": "-ZAhXRFD4BATZGlkOnBlZXI6NHpRbVVMNjFOYzFGN2lvaUt4SE5xd25KWFg0c3JoRnNLS1BvNlRyQ21oTTNkZnBxINce082jnb_QpUKx6O0LU8JgGHzLjbq2w1zT6LDreHfL4BAA"
+    }
+  }
+}

@@ -39,7 +39,7 @@ import { IdentityResolver } from '../../src/services/identity-resolver.js';
 import { RelationshipStore } from '../../src/relationship/store.js';
 import { RelationshipManager } from '../../src/relationship/manager.js';
 import { encodeOobi } from '../../src/relationship/oobi.js';
-import { tspSeal, peekEnvelope } from '../../src/tsp/v3/message.js';
+import { tspSeal, tspOpen, peekEnvelope } from '../../src/tsp/wire/message.js';
 import type { LocalIdentity } from '../../src/relationship/types.js';
 import type { TspTransport, TransportAddress } from '../../src/transport/types.js';
 import type { DidDocument } from '../../src/did/types.js';
@@ -99,6 +99,22 @@ class MockTransport implements TspTransport {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * An in-memory DID directory standing in for the anchored resolver a real
+ * deployment has (the agent asks its VTA; the utility server reads its own
+ * database).
+ *
+ * TSP 1.0 tells a receiver to RESOLVE the sender VID rather than read a document
+ * out of the message, so a first contact needs *some* resolver. These stub
+ * identities use `did:test:` DIDs (deliberately not long-form `did:peer:4`, which
+ * would self-resolve), so the directory is what makes them resolvable.
+ */
+const DID_DIRECTORY = new Map<string, DidDocument>();
+
+function resolveFromDirectory(did: string): DidDocument | undefined {
+  return DID_DIRECTORY.get(did);
+}
 
 function makeIdentity(peerId: string, multiaddrs: string[] = []): {
   identity: LocalIdentity;
@@ -160,9 +176,15 @@ function makeIdentity(peerId: string, multiaddrs: string[] = []): {
     didDocumentJson: JSON.stringify(didDocument),
   });
   const store = new RelationshipStore(db, resolver);
+  DID_DIRECTORY.set(didId, didDocument);
 
   const transport = new MockTransport();
-  const manager = new RelationshipManager({ transport, store, identity });
+  const manager = new RelationshipManager({
+    transport,
+    store,
+    identity,
+    resolvePeerDocument: async (did) => resolveFromDirectory(did),
+  });
   manager.start();
 
   return { identity, transport, store, manager };
@@ -202,10 +224,10 @@ function base58btcEncode(bytes: Uint8Array): string {
 
 /** Wait for all pending microtasks to settle (for fire-and-forget async handlers). */
 function flushMicrotasks(): Promise<void> {
-  // Use a longer timeout to allow async operations (including verifyDidPeer4 if needed)
-  // to complete. The manager's handleMessage is fire-and-forget, so we need to wait
-  // for the async chain to settle.
-  return new Promise(resolve => setTimeout(resolve, 50));
+  // The receive path is now fully async — parse, resolve, verify, HPKE-open, and
+  // for an accept an HPKE-seal — so give the chain room to finish. The manager's
+  // handleMessage is fire-and-forget, so the test must wait for it explicitly.
+  return new Promise(resolve => setTimeout(resolve, 250));
 }
 
 // ---------------------------------------------------------------------------
@@ -419,7 +441,7 @@ test('RelationshipManager: RFA with wrong digest is silently discarded', async (
 // XRFD decline (rev 3) — a refused invite must be LOUD, not a 30 s timeout
 // ---------------------------------------------------------------------------
 
-test('RelationshipManager: a mis-addressed invite is DECLINED with an XRFD (no silent drop)', async () => {
+test('RelationshipManager: a mis-addressed invite is silently DROPPED (no record, no reply)', async () => {
   const a = makeIdentity('12D3KooWPeerA', ['/ip4/127.0.0.1/tcp/4001']);
   const b = makeIdentity('12D3KooWPeerB', ['/ip4/127.0.0.1/tcp/4002']);
   const c = makeIdentity('12D3KooWPeerC', ['/ip4/127.0.0.1/tcp/4003']);
@@ -437,23 +459,14 @@ test('RelationshipManager: a mis-addressed invite is DECLINED with an XRFD (no s
   b.transport.deliverMessage(rfiMessage, aAddr);
   await flushMicrotasks();
 
-  // The invite must NOT have created a relationship on B...
+  // TSP 1.0 §3.6: a message that fails validation SHOULD be silently discarded,
+  // and a receiver SHOULD NOT respond — any reply leaks information and, for a
+  // message not addressed to us, could only be based on unverified data.
   assert.equal(
     b.store.get(b.identity.did, a.identity.did), undefined,
-    'a refused invite must not create a relationship record',
+    'a mis-addressed invite must not create a relationship record',
   );
-  // ...and B must have answered with exactly one XRFD decline.
-  assert.equal(b.transport.sent.length, 1, 'B must reply with a single decline');
-  const declined = peekEnvelope(b.transport.sent[0].message);
-  assert.equal(declined.payloadType, 'TSP_RFD', 'the decline must be a TSP_RFD (XRFD)');
-  assert.equal(declined.vidSender, b.identity.did);
-  assert.equal(declined.vidReceiver, a.identity.did);
-  // The decline carries the digest of the message being declined, so the
-  // initiator can correlate it with the exact invite it sent.
-  assert.deepEqual(
-    declined.digest, peekEnvelope(rfiMessage).digest,
-    'the decline must echo the declined invite digest',
-  );
+  assert.equal(b.transport.sent.length, 0, 'B must not answer a message addressed to someone else');
 });
 
 test('RelationshipManager: an inbound XRFD marks our outbound invite rejected', async () => {
@@ -467,9 +480,18 @@ test('RelationshipManager: an inbound XRFD marks our outbound invite rejected', 
   // Before the decline: outbound-pending.
   assert.equal(a.store.get(a.identity.did, b.identity.did)!.status, 'pending');
 
-  // B declines, echoing the digest of the invite it refused.
-  const declinedDigest = peekEnvelope(a.transport.sent[0].message).digest!;
-  const rfd = tspSeal({
+  // B declines, echoing the digest of the invite it refused. The invite is
+  // sealed, so the digest is read by OPENING it as B would.
+  const invite = await tspOpen({
+    message: a.transport.sent[0].message,
+    senderPublicKey: a.identity.signingKeyPair.publicKey,
+    decryption: {
+      agreementKeyPair: b.identity.agreementKeyPair,
+      hybridKemKeyPair: b.identity.hybridKemKeyPair,
+    },
+  });
+  const declinedDigest = (invite.payload as { digest: { code: 'I' | 'F'; bytes: Uint8Array } }).digest;
+  const rfd = await tspSeal({
     vidSender: b.identity.did, vidReceiver: a.identity.did,
     payload: { type: 'TSP_RFD', digest: declinedDigest },
     signingSecretKey: b.identity.signingKeyPair.secretKey,
@@ -499,9 +521,9 @@ test('RelationshipManager: a decline never downgrades an established relationshi
 
   // A stale / duplicate decline arrives (signed by B, so it also exercises the
   // verified path — A now holds B's key from the RFA).
-  const rfd = tspSeal({
+  const rfd = await tspSeal({
     vidSender: b.identity.did, vidReceiver: a.identity.did,
-    payload: { type: 'TSP_RFD', digest: new Uint8Array(32).fill(0x42) },
+    payload: { type: 'TSP_RFD', digest: { code: 'I', bytes: new Uint8Array(32).fill(0x42) } },
     signingSecretKey: b.identity.signingKeyPair.secretKey,
   });
   a.transport.deliverMessage(rfd, bAddr);

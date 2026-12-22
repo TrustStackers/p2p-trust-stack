@@ -40,6 +40,8 @@ import {
   decodeMlDsa65Signature,
 } from '../crypto/pqc.js';
 import type { OobiPayload } from './types.js';
+import { isLongFormPeer4 } from './contact-did.js';
+import { logger } from '../util/logger.js';
 
 // ---------------------------------------------------------------------------
 // Encode
@@ -109,7 +111,7 @@ export function verifyOobiSignature(oobi: OobiPayload, mlDsa65PublicKey: Uint8Ar
   return mlDsa65Verify(oobi.mlDsa65Signature, oobiIntroductionBytes(oobi), mlDsa65PublicKey);
 }
 
-/** The 4-item body (vid, peerId, multiaddrs, did) shared by encode/sign/verify. */
+/** The body items (cesrVid, peerId, multiaddrs, did, contactDid) shared by encode/sign/verify. */
 function encodeOobiBodyItems(oobi: OobiPayload) {
   // Decode the VID string back to raw bytes for encoding.
   // The VID is already a CESR-encoded ED25519_PUBLIC_KEY string (44 chars starting with 'D').
@@ -123,14 +125,24 @@ function encodeOobiBodyItems(oobi: OobiPayload) {
 
   const peerIdBytes = new TextEncoder().encode(oobi.peerId);
   const multiaddrsJsonBytes = new TextEncoder().encode(JSON.stringify(oobi.multiaddrs));
-  // The sender's real DID is REQUIRED (strict 4-item OOBI — no 3-item legacy).
   const didBytes = new TextEncoder().encode(oobi.did);
+  // A first contact must be resolvable from the artifact alone, so the OOBI
+  // carries the self-resolving contact VID (long-form did:peer:4).
+  const contactBytes = new TextEncoder().encode(oobi.contactDid ?? oobi.did);
+  if (!oobi.contactDid && !oobi.did.startsWith('did:peer:4')) {
+    logger.warn(
+      `[oobi] no self-resolving contact VID supplied for ${oobi.did.slice(0, 24)}… — a peer ` +
+      'cannot resolve this DID on first contact (TSP 1.0 has no inline document). ' +
+      'Pass `contactDid: identity.contactDid`.',
+    );
+  }
 
   return [
     { code: CESR_CODES.ED25519_PUBLIC_KEY, bytes: vidItem.bytes },
     { code: CESR_CODES.VARIABLE_BYTES, bytes: peerIdBytes },
     { code: CESR_CODES.VARIABLE_BYTES, bytes: multiaddrsJsonBytes },
     { code: CESR_CODES.VARIABLE_BYTES, bytes: didBytes },
+    { code: CESR_CODES.VARIABLE_BYTES, bytes: contactBytes },
   ];
 }
 
@@ -148,15 +160,16 @@ function encodeOobiBodyItems(oobi: OobiPayload) {
 export function decodeOobi(encoded: string): OobiPayload {
   const items = cesrDecodeGroup(encoded);
 
-  // 4 items = the established (unsigned) introduction; 5 = the same plus an
-  // ML-DSA-65 signature item. Anything else is not an OOBI.
-  if (items.length !== 4 && items.length !== 5) {
+  // 5 items = the introduction (vid, peerId, multiaddrs, did, contactDid);
+  // 6 = the same plus an ML-DSA-65 signature item. The contact VID is required:
+  //    a peer that cannot resolve our VID cannot form a relationship at all.
+  if (items.length !== 5 && items.length !== 6) {
     throw new SyntaxError(
-      `decodeOobi: expected 4 items (or 5 with an ML-DSA-65 signature) in OOBI group frame, got ${items.length}`,
+      `decodeOobi: expected 5 items (or 6 with an ML-DSA-65 signature) in OOBI group frame, got ${items.length}`,
     );
   }
 
-  const [vidItem, peerIdItem, multiaddrsItem, didItem, sigItem] = items;
+  const [vidItem, peerIdItem, multiaddrsItem, didItem, contactItem, sigItem] = items;
 
   if (vidItem.code !== CESR_CODES.ED25519_PUBLIC_KEY) {
     throw new SyntaxError(
@@ -201,6 +214,27 @@ export function decodeOobi(encoded: string): OobiPayload {
     throw new SyntaxError('decodeOobi: empty did item');
   }
 
+  // The 5th item carries the self-resolving contact VID (long-form did:peer:4).
+  if (contactItem.code !== CESR_CODES.VARIABLE_BYTES) {
+    throw new SyntaxError('decodeOobi: expected VARIABLE_BYTES for the contact DID');
+  }
+  const contactDid = new TextDecoder().decode(contactItem.bytes);
+  if (!contactDid) {
+    throw new SyntaxError(
+      'decodeOobi: empty contact DID — a peer that cannot be resolved cannot be connected to',
+    );
+  }
+  if (contactDid !== did && !contactDid.startsWith(did) && !isLongFormPeer4(contactDid)) {
+    // Not fatal: a VTC invite names the community DID in `did` while the dialable
+    // node is the server, so the two legitimately differ. It IS worth saying,
+    // because a contact VID that is neither this identity's DID nor a long-form
+    // did:peer:4 cannot be resolved by a peer on first contact.
+    logger.warn(
+      `[oobi] contact VID ${JSON.stringify(contactDid.slice(0, 40))} is neither the OOBI's DID ` +
+      `nor a long-form did:peer:4 — a peer may be unable to resolve it`,
+    );
+  }
+
   // Optional 5th item: the ML-DSA-65 introduction signature (`1AAQ` text).
   let mlDsa65Signature: Uint8Array | undefined;
   if (sigItem) {
@@ -212,5 +246,5 @@ export function decodeOobi(encoded: string): OobiPayload {
     mlDsa65Signature = decodeMlDsa65Signature(new TextDecoder().decode(sigItem.bytes));
   }
 
-  return { cesrVid: vid, peerId, multiaddrs, did, mlDsa65Signature };
+  return { cesrVid: vid, peerId, multiaddrs, did, contactDid, mlDsa65Signature };
 }

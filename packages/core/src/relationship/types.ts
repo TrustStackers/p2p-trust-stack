@@ -12,7 +12,8 @@
 
 import type { DidDocument } from '../did/types.js';
 import type { TransportAddress } from '../transport/types.js';
-import type { Vid } from '../tsp/v3/types.js';
+import type { Vid } from '../tsp/wire/types.js';
+import type { DigestCode } from '../tsp/fields.js';
 
 // ---------------------------------------------------------------------------
 // OOBI (Out-of-Band Introduction)
@@ -34,26 +35,36 @@ export interface OobiPayload {
   /**
    * CESR-encoded Ed25519 public key of the introducer — the OOBI's FIRST item.
    *
-   * A KEY, not a DID (in Rev 3 the identity reference is `did`, the fourth item).
-   * The name is `cesrVid` so it cannot be confused with `did`; the wire bytes are
-   * unchanged (the CESR group items are positional).
+   * A KEY, not a DID (the identity reference is `did`). The name is `cesrVid` so
+   * it cannot be confused with `did`.
    */
   cesrVid: Vid;
   /** libp2p PeerID string. */
   peerId: string;
   /** libp2p multiaddrs (may be empty). */
   multiaddrs: string[];
-  /** The sender's real DID string (required). */
+  /** The sender's real DID string (required) — the witnessed/stable identity. */
   did: string;
+  /**
+   * The sender's self-resolving contact VID: a long-form `did:peer:4` that
+   * embeds the document a peer needs to resolve it offline (see
+   * `deriveContactDid`).
+   *
+   * TSP 1.0 gives a receiver no way to be handed a document inside a message, so
+   * this is what makes a first contact possible when `did` is not self-describing
+   * (`did:scid:vh`). Callers that own an identity MUST pass
+   * `identity.contactDid`; when omitted it falls back to `did`, which is only
+   * correct when `did` is itself a long-form `did:peer:4` (the encoder warns).
+   */
+  contactDid?: string;
   /**
    * Optional ML-DSA-65 signature over this introduction (raw 3309 bytes), as
    * produced by `signOobi`.
    *
-   * An OOBI is the canonical OUT-OF-BAND INTRODUCTION: it is copied by hand
-   * between parties and is the artifact that establishes who a peer is before any
-   * TSP message flows — so it is exactly the kind of high-value, long-lived,
-   * asynchronous statement the PQ root of trust is for. A 5th CESR item carries
-   * it; the 4-item form remains valid (unsigned) for backward compatibility.
+   * An OOBI is the canonical OUT-OF-BAND INTRODUCTION — copied by hand, it is the
+   * artifact that establishes who a peer is before any TSP message flows, so it
+   * is exactly the high-value, long-lived, asynchronous statement the PQ root of
+   * trust is for.
    */
   mlDsa65Signature?: Uint8Array;
 }
@@ -86,6 +97,12 @@ export interface RelationshipRecord {
   status: RelationshipStatus;
   /** Self-addressing digest of the winning RFI payload. */
   rfiDigest?: Uint8Array;
+  /**
+   * Derivation code of `rfiDigest`. A peer may invite with a Blake2b-256 digest
+   * (`F`), and the accept must echo it back under the SAME code, so the code has
+   * to be remembered alongside the bytes. Defaults to SHA2-256 (`I`).
+   */
+  rfiDigestCode: DigestCode;
   /** Self-addressing digest of the RFA payload (set when bidirectional). */
   rfaReplyDigest?: Uint8Array;
   /** Remote endpoint's Ed25519 signing key (32 bytes, from inlined didDocument). */
@@ -160,6 +177,20 @@ export interface LocalIdentity {
    * relationship records). e.g., "did:peer:4:z..."
    */
   did: string;
+  /**
+   * The self-resolving **contact VID** this identity names itself by on the TSP
+   * wire: a long-form `did:peer:4` built from the SAME signing/agreement keys as
+   * `did`, so a peer that has never met us can resolve it offline.
+   *
+   * TSP 1.0 requires the receiver to resolve `VID_sndr` and provides no field for
+   * a sender to hand over its document, so an identity whose `did` needs a
+   * support system (`did:scid:vh` needs its rotation log) is otherwise
+   * unreachable on first contact.
+   *
+   * Absent ⇒ the identity DID is used as-is, which is correct for a long-form
+   * `did:peer:4` identity (derive it with `deriveContactDid`).
+   */
+  contactDid?: string;
   /**
    * Full DID document (inlined in RFI/RFA payloads per task 4.7).
    * This is the resolved document (with the `id` field populated).

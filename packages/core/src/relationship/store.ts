@@ -28,6 +28,7 @@ import type {
   RelationshipStatus,
 } from './types.js';
 import { buildCleanPeer4FromDocument, extractDisplayNameFromDocument } from './key-extract.js';
+import { DIGEST_CODE_SHA256, type DigestCode } from '../tsp/fields.js';
 import { ceremonyTrace } from './ceremony-trace.js';
 import { generateUuid } from '../db/uuid-helpers.js';
 import { logger } from '../util/logger.js';
@@ -46,6 +47,7 @@ interface RelationshipRow {
   status: string;
   remote_transport: string | null;
   rfi_digest: Buffer | null;
+  rfi_digest_code: string | null;
   rfa_reply_digest: Buffer | null;
   created_at: number;
   updated_at: number;
@@ -80,6 +82,22 @@ export class RelationshipStore {
     this.resolver = resolver;
   }
 
+  /**
+   * Compare two digests as UNSIGNED BYTE STRINGS, which is how TSP 1.0 breaks an
+   * RFI race (§7.2.3): the raw digest bytes are compared — the CESR derivation
+   * code and any text-domain encoding excluded — and the lower one wins. A proper
+   * prefix counts as lower, hence the length tie-break.
+   *
+   * @returns negative when `a` is lower, positive when `b` is lower, 0 when equal
+   */
+  private static compareDigests(a: Uint8Array, b: Uint8Array): number {
+    const len = Math.min(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+      if (a[i] !== b[i]) return a[i] - b[i];
+    }
+    return a.length - b.length;
+  }
+
   // ---------------------------------------------------------------------------
   // Insert outbound (when we send an RFI)
   // ---------------------------------------------------------------------------
@@ -93,6 +111,8 @@ export class RelationshipStore {
     didDocument?: DidDocument;
     remoteTransport: TransportAddress;
     rfiDigest?: Uint8Array;
+    /** Derivation code of `rfiDigest` (this stack always derives SHA2-256). */
+    rfiDigestCode?: DigestCode;
     /** Subject kind for the remote identity ('human' | 'organization'). Defaults to 'human'. */
     subjectKind?: string;
   }): void {
@@ -127,8 +147,9 @@ export class RelationshipStore {
       INSERT INTO relationships
         (local_identity_uuid, remote_identity_uuid,
          local_did_document_uuid, remote_did_document_uuid,
-         direction, status, remote_transport, rfi_digest, uuid, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 'outbound', 'pending', ?, ?, ?, unixepoch(), unixepoch())
+         direction, status, remote_transport, rfi_digest, rfi_digest_code,
+         uuid, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'outbound', 'pending', ?, ?, ?, ?, unixepoch(), unixepoch())
     `).run(
       local.identityUuid,
       remote.identityUuid,
@@ -136,6 +157,7 @@ export class RelationshipStore {
       remote.didDocumentUuid,
       JSON.stringify(params.remoteTransport),
       params.rfiDigest ?? null,
+      params.rfiDigestCode ?? DIGEST_CODE_SHA256,
       generateUuid(),
     );
   }
@@ -151,7 +173,9 @@ export class RelationshipStore {
     remoteMethod: string;
     didDocument: DidDocument;
     remoteTransport: TransportAddress;
-    rfiDigest?: Uint8Array;
+    rfiDigest: Uint8Array;
+    /** Derivation code of the invite's digest (a peer may use `F`). */
+    rfiDigestCode?: DigestCode;
     /** Subject kind for the remote identity ('human' | 'organization'). Defaults to 'human'. */
     subjectKind?: string;
   }): 'accepted' | 'rejected-lower-digest' {
@@ -165,35 +189,52 @@ export class RelationshipStore {
       recordedByNode: 'tsp-bridge',
       subjectKind: params.subjectKind,
     });
+    const digestCode = params.rfiDigestCode ?? DIGEST_CODE_SHA256;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.db.prepare(`
-        SELECT direction FROM relationships
+        SELECT direction, rfi_digest FROM relationships
         WHERE local_identity_uuid = ? AND remote_identity_uuid = ?
-      `).get(local.identityUuid, remote.identityUuid) as { direction: string } | undefined;
+      `).get(local.identityUuid, remote.identityUuid) as
+        { direction: string; rfi_digest: Uint8Array | null } | undefined;
 
       if (existing && existing.direction === 'outbound') {
+        // Both ends invited each other. TSP 1.0 breaks the race by digest: the
+        // LOWER digest wins, and the endpoint whose invite lost proceeds as the
+        // responder. Keeping the wrong one would leave the two sides waiting for
+        // each other's accept forever.
+        const ours = existing.rfi_digest ? new Uint8Array(existing.rfi_digest) : undefined;
+        const comparison = ours ? RelationshipStore.compareDigests(ours, params.rfiDigest) : 1;
+
+        if (comparison < 0) {
+          // Our invite wins: do not accept theirs, and do not answer it.
+          this.db.exec('COMMIT');
+          return 'rejected-lower-digest';
+        }
+
         this.db.prepare(`
           UPDATE relationships SET direction = 'bidirectional', status = 'established',
-            remote_transport = ?, rfi_digest = COALESCE(rfi_digest, ?),
+            remote_transport = ?, rfi_digest = ?, rfi_digest_code = ?,
             updated_at = unixepoch()
           WHERE local_identity_uuid = ? AND remote_identity_uuid = ?
         `).run(
           JSON.stringify(params.remoteTransport),
-          params.rfiDigest ?? null,
+          params.rfiDigest,
+          digestCode,
           local.identityUuid,
           remote.identityUuid,
         );
       } else if (existing) {
         this.db.prepare(`
           UPDATE relationships SET direction = 'inbound', status = 'pending',
-            remote_transport = ?, rfi_digest = COALESCE(rfi_digest, ?),
+            remote_transport = ?, rfi_digest = ?, rfi_digest_code = ?,
             updated_at = unixepoch()
           WHERE local_identity_uuid = ? AND remote_identity_uuid = ?
         `).run(
           JSON.stringify(params.remoteTransport),
-          params.rfiDigest ?? null,
+          params.rfiDigest,
+          digestCode,
           local.identityUuid,
           remote.identityUuid,
         );
@@ -202,15 +243,17 @@ export class RelationshipStore {
           INSERT INTO relationships
             (local_identity_uuid, remote_identity_uuid,
              local_did_document_uuid, remote_did_document_uuid,
-             direction, status, remote_transport, rfi_digest, uuid, created_at, updated_at)
-          VALUES (?, ?, ?, ?, 'inbound', 'pending', ?, ?, ?, unixepoch(), unixepoch())
+             direction, status, remote_transport, rfi_digest, rfi_digest_code,
+             uuid, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'inbound', 'pending', ?, ?, ?, ?, unixepoch(), unixepoch())
         `).run(
           local.identityUuid,
           remote.identityUuid,
           local.didDocumentUuid,
           remote.didDocumentUuid,
           JSON.stringify(params.remoteTransport),
-          params.rfiDigest ?? null,
+          params.rfiDigest,
+          digestCode,
           generateUuid(),
         );
       }
@@ -222,6 +265,7 @@ export class RelationshipStore {
       throw e;
     }
   }
+
 
   // ---------------------------------------------------------------------------
   // Confirm bidirectional (when we receive a valid RFA)
@@ -347,7 +391,7 @@ export class RelationshipStore {
     r.uuid, r.local_identity_uuid, r.remote_identity_uuid,
     r.local_did_document_uuid, r.remote_did_document_uuid,
     r.direction, r.status, r.remote_transport,
-    r.rfi_digest, r.rfa_reply_digest,
+    r.rfi_digest, r.rfi_digest_code, r.rfa_reply_digest,
     r.created_at, r.updated_at, r.personhood_status,
     lid.did AS localDid, rid.did AS remoteDid,
     ked.public_key AS remoteEd25519Key,
@@ -400,6 +444,32 @@ export class RelationshipStore {
     `).get(remote.identityUuid) as { public_key: Uint8Array } | undefined;
 
     return row ? new Uint8Array(row.public_key) : undefined;
+  }
+
+  /**
+   * Find a stored DID document by DID, accepting a SHORT-FORM `did:peer:4` that
+   * is the prefix of the long form we hold.
+   *
+   * TSP 1.0 lets a peer name itself by its short DID once a relationship exists
+   * (the long form, which embeds its document, is only needed for first contact).
+   * Mapping the short form back to the long one is what lets the receiver resolve
+   * the sender and key the relationship record by the canonical DID.
+   *
+   * @returns the canonical DID plus its document, or `undefined` when unknown
+   */
+  findDidDocument(did: string): { did: string; document: DidDocument } | undefined {
+    const row = this.db.prepare(`
+      SELECT did, document_json FROM did_documents
+       WHERE (did = ? OR did LIKE ?) AND document_json IS NOT NULL
+       LIMIT 1
+    `).get(did, `${did}:%`) as { did: string; document_json: string | null } | undefined;
+
+    if (!row?.document_json) return undefined;
+    try {
+      return { did: row.did, document: JSON.parse(row.document_json) as DidDocument };
+    } catch {
+      return undefined;
+    }
   }
 
   get(localDid: string, remoteDid: string): RelationshipRecord | undefined {
@@ -655,6 +725,7 @@ export class RelationshipStore {
       direction: row.direction as RelationshipDirection,
       status: row.status as RelationshipStatus,
       rfiDigest: row.rfi_digest ? new Uint8Array(row.rfi_digest) : undefined,
+      rfiDigestCode: row.rfi_digest_code === 'F' ? 'F' : 'I',
       rfaReplyDigest: row.rfa_reply_digest ? new Uint8Array(row.rfa_reply_digest) : undefined,
       remoteEd25519Key: row.remoteEd25519Key ? new Uint8Array(row.remoteEd25519Key) : undefined,
       remoteX25519Key: row.remoteX25519Key ? new Uint8Array(row.remoteX25519Key) : undefined,

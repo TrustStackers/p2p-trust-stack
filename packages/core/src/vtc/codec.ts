@@ -26,7 +26,7 @@ import {
   CESR_CODES,
 } from '../crypto/cesr.js';
 import { sha256 } from '../crypto/primitives.js';
-import type { CesrVid } from '../tsp/v3/types.js';
+import type { CesrVid } from '../crypto/cesr-vid.js';
 import type {
   Vrc,
   VtcGovernanceDoc,

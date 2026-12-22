@@ -51,6 +51,15 @@ export interface BuildVtcInviteParams {
   /** The server's REAL libp2p peerId (no packing — this must stay dialable). */
   peerId: string;
   multiaddrs: string[];
+  /**
+   * The server's self-resolving contact VID (long-form `did:peer:4`), which is
+   * what an agent can actually resolve before any relationship exists.
+   *
+   * Supplied by the caller that owns the server identity (`identity.contactDid`).
+   * When absent the connection OOBI falls back to the DID, which only works if
+   * that DID is itself a long-form `did:peer:4`; a warning is logged otherwise.
+   */
+  contactDid?: string | null;
 }
 
 export interface VtcInviteArtifact {
@@ -104,12 +113,24 @@ export function buildVtcInvite(params: BuildVtcInviteParams): VtcInviteArtifact 
   // PQ key (H2 prerequisite #2). The legacy `invite` token below is deliberately
   // NOT signed: its bytes are a compatibility contract (an already-issued token
   // must stay valid and byte-identical), and it is not the artifact agents dial.
+  const contactDid = params.contactDid && params.contactDid.length > 0
+    ? params.contactDid
+    : (connectionDid ?? communityDid);
+  if (!params.contactDid && !contactDid.startsWith('did:peer:4')) {
+    logger.warn(
+      '[vtc-invite] no self-resolving contact DID was supplied — the connection OOBI names ' +
+      'a DID an agent cannot resolve on first contact (TSP 1.0 has no inline document). ' +
+      'Pass `contactDid: identity.contactDid`.',
+    );
+  }
+
   const signerFor = getOobiSignerFor(connectionDid ?? communityDid);
   const connectionOobi = encodeOobi(maybeSignOobi({
     cesrVid: vid,
     peerId,
     multiaddrs,
     did: connectionDid ?? communityDid,
+    contactDid,
   }));
   if (!signerFor) {
     logger.info(
@@ -125,6 +146,9 @@ export function buildVtcInvite(params: BuildVtcInviteParams): VtcInviteArtifact 
       peerId: packInvitePeerField(communityDid, peerId),
       multiaddrs,
       did: communityDid,
+      // The legacy token is a *label*, not a dial target, so it carries the same
+      // contact DID as the connection artifact rather than inventing one.
+      contactDid,
     }),
     connectionOobi,
     communityDid,

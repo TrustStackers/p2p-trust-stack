@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const PKGS = ['core', 'app-api'];
-const EXPECTED_MIGRATIONS = 20;
+const EXPECTED_MIGRATIONS = 21;
 
 let failures = 0;
 const ok = (m) => console.log(`  ok   ${m}`);

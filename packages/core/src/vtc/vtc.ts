@@ -18,7 +18,8 @@ import { DidPeer4Method } from '../did/did-peer4-method.js';
 import type { DidResolver } from '../did/did-resolver.js';
 
 import type { DidMethod } from '../did/did-method.js';
-import type { Vid, CesrVid } from '../tsp/v3/types.js';
+import type { Vid } from '../tsp/wire/types.js';
+import type { CesrVid } from '../crypto/cesr-vid.js';
 import { computeGovernanceDocDigest, computeVrcDigest } from './codec.js';
 import type {
   Vrc,

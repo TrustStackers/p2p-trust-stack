@@ -48,7 +48,13 @@ export interface ClearResultDto {
 }
 
 export interface MessagingApi {
-  /** Send a text or binary message. */
+  /**
+   * Send a text or binary message.
+   *
+   * Confidential by DEFAULT: TSP 1.0 makes a sealed payload the normal case, so a
+   * caller has to ask explicitly (`{ confidential: false }`) for a signed-only
+   * message — which is only appropriate for content that is already public.
+   */
   send(
     peerDid: string,
     body: string | Uint8Array,
@@ -120,7 +126,8 @@ export function createMessagingApi(ctx: DomainContext, deps: MessagingDeps): Mes
   return {
     async send(peerDid, body, opts = {}): Promise<SendResultDto> {
       const agent = requireAgent(ctx, 'send a message');
-      const confidential = opts.confidential === true;
+      // Sealed unless the caller explicitly opts out (see MessagingApi.send).
+      const confidential = opts.confidential !== false;
       const text = typeof body === 'string' ? body : new TextDecoder().decode(body);
       const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body;
 

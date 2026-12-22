@@ -24,7 +24,7 @@
 import { issueVrc, verifyVrc, verifyVrcResolved } from '../vtc/vtc.js';
 import type { DidResolver } from '../did/did-resolver.js';
 import type { Ed25519KeyPair } from '../crypto/primitives.js';
-import type { CesrVid } from '../tsp/v3/types.js';
+import type { CesrVid } from '../crypto/cesr-vid.js';
 import type { Vrc, VrcVerifyResult, VtcGovernanceDoc } from '../vtc/types.js';
 
 // ---------------------------------------------------------------------------

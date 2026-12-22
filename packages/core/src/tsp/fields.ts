@@ -17,6 +17,7 @@
  */
 
 import { cesrEncode, cesrDecode, CESR_CODES } from '../crypto/cesr.js';
+import { Matter } from 'cesr';
 
 // ---------------------------------------------------------------------------
 // VID_String — the Rev 3 "self-certifying key" identifier
@@ -77,12 +78,66 @@ export const TSP_FIELD_CTL = 'XCTL' as const;
 export const TSP_FIELD_SCS = 'XSCS' as const;
 /** Nested / routed message hop. */
 export const TSP_FIELD_HOP = 'XHOP' as const;
-/** Relationship-forming invite (was `TSP_RFI` in v2). */
+/** Relationship-forming invite. */
 export const TSP_FIELD_RFI = 'XRFI' as const;
-/** Relationship-forming accept (was `TSP_RFA` in v2). */
+/** Relationship-forming accept. */
 export const TSP_FIELD_RFA = 'XRFA' as const;
-/** Relationship-forming decline (new in Rev 3). */
+/** Relationship-forming decline / relationship cancel. */
 export const TSP_FIELD_RFD = 'XRFD' as const;
+/** Padding message — carries no information and MUST be silently discarded. */
+export const TSP_FIELD_PAD = 'XPAD' as const;
+
+// ---------------------------------------------------------------------------
+// Digest derivation codes (spec §9.4.6)
+// ---------------------------------------------------------------------------
+
+/** A digest derivation code: `I` = SHA2-256, `F` = Blake2b-256. */
+export type DigestCode = 'I' | 'F';
+
+/** SHA2-256 digest derivation code. */
+export const DIGEST_CODE_SHA256: DigestCode = 'I';
+/** Blake2b-256 digest derivation code. */
+export const DIGEST_CODE_BLAKE2B: DigestCode = 'F';
+
+/** Narrow a raw character to a supported digest code. */
+export function asDigestCode(code: string): DigestCode {
+  if (code === DIGEST_CODE_SHA256 || code === DIGEST_CODE_BLAKE2B) return code;
+  throw new SyntaxError(`unsupported digest derivation code ${JSON.stringify(code)} (expected I or F)`);
+}
+
+/**
+ * Encode a 32-byte digest with the given derivation code.
+ *
+ * CESR packs a one-character code into the TOP SIX BITS of the primitive, so a
+ * digest is NOT `code + base64(bytes)`: the byte stream is shifted. `Matter`
+ * does that packing, and using it here is what keeps the echoed `Digest` of a
+ * `TSP_RFA` byte-identical to the invite's (and hence its SAID reproducible).
+ */
+export function encodeDigest(code: DigestCode, bytes: Uint8Array): string {
+  if (bytes.length !== 32) {
+    throw new RangeError(`encodeDigest: digest must be 32 bytes, got ${bytes.length}`);
+  }
+  return Matter.from(code === DIGEST_CODE_BLAKE2B ? Matter.Code.Blake2b_256 : Matter.Code.SHA2_256, bytes).text();
+}
+
+/**
+ * Decode a digest primitive to its derivation code and 32 raw bytes.
+ * @throws SyntaxError if the text is not an `I`/`F` digest primitive
+ */
+export function decodeDigest(value: string): { code: DigestCode; bytes: Uint8Array } {
+  const peek = Matter.peek(new TextEncoder().encode(value));
+  if (!peek.frame) {
+    throw new SyntaxError(`decodeDigest: not a CESR primitive: ${JSON.stringify(value.slice(0, 8))}`);
+  }
+  const code = asDigestCode(peek.frame.code);
+  const bytes = new Uint8Array(peek.frame.raw);
+  if (bytes.length !== 32) {
+    throw new SyntaxError(`decodeDigest: expected a 32-byte digest, got ${bytes.length} bytes`);
+  }
+  return { code, bytes };
+}
+
+
 
 // ---------------------------------------------------------------------------
 // CESR 2.0 / post-quantum identifiers

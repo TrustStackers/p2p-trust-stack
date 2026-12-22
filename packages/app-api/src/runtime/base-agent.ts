@@ -36,7 +36,7 @@ import { keys } from '@libp2p/crypto';
 
 import type { DidMethod } from '@p2p-trust-stack/core/did/did-method.js';
 import type { DidDocument } from '@p2p-trust-stack/core/did/types.js';
-import type { CesrVid } from '@p2p-trust-stack/core/tsp/v3/types.js';
+import type { CesrVid } from '@p2p-trust-stack/core/crypto/cesr-vid.js';
 import type { RotationLogEntry } from '@p2p-trust-stack/core/did/rotation-types.js';
 
 import { Libp2pTransport } from '@p2p-trust-stack/core/transport/index.js';
@@ -50,6 +50,7 @@ import {
 import { RelationshipStore } from '@p2p-trust-stack/core/relationship/store.js';
 import { RelationshipManager } from '@p2p-trust-stack/core/relationship/manager.js';
 import { encodeOobi, decodeOobi, signOobi } from '@p2p-trust-stack/core/relationship/oobi.js';
+import { deriveContactDid } from '@p2p-trust-stack/core/relationship/contact-did.js';
 import {
   acknowledgePeer,
   handlePersonhoodAck,
@@ -638,6 +639,17 @@ export abstract class BaseAgent implements AgentHandle {
     docWithTransport.id = this.identity.did;
     this.identity = { ...this.identity, didDocument: docWithTransport };
 
+    // Derive the self-resolving CONTACT VID from those same keys. A peer resolves
+    // this on first contact (TSP 1.0 has no inline-document field), which is what
+    // makes this agent reachable when its identity DID needs a support system —
+    // did:scid:vh needs its rotation log. For a did:peer:4 identity it is the DID.
+    const contact = await deriveContactDid(this.identity);
+    this.identity = { ...this.identity, contactDid: contact.did };
+    logger.info(
+      `[Agent] contact VID (${contact.did === this.identity.did ? 'identity DID' : 'derived from identity keys'}): ` +
+      `${contact.did.slice(0, 32)}…`,
+    );
+
     // Boot the transport. Use injected instance if provided, otherwise create default.
     this.transport = this.transport ?? new Libp2pTransport(this.libp2pNode);
     await this.transport.start();
@@ -897,7 +909,7 @@ export abstract class BaseAgent implements AgentHandle {
                 return result.outcome === 'committed';
               }
               if (payload instanceof Uint8Array) {
-                await this.manager.sendMessage(targetVid, payload);
+                await this.manager.sendConfidentialMessage(targetVid, payload);
                 return true;
               }
               return false;
@@ -1344,11 +1356,21 @@ export abstract class BaseAgent implements AgentHandle {
       multiaddrs: us.multiaddrs,
       peerRelayAddr: us.relayAddr,
     });
+    // The OOBI must name a VID the agent can resolve: the server's self-resolving
+    // contact DID. Without it we would be dialling a DID whose keys we cannot get.
+    if (!us.contactDid) {
+      logger.warn(
+        '[Agent] discovery-based utility-server connect skipped: the server advertises no ' +
+        'self-resolving contact VID, so its keys cannot be resolved on first contact',
+      );
+      return false;
+    }
     const oobi = encodeOobi({
       cesrVid,
       peerId: us.peerId,
       multiaddrs: dialCandidateAddrs(dialCandidates),
       did: us.did!,
+      contactDid: us.contactDid,
     });
     await this.configureUtilityServer({ utilityServerOobi: oobi });
     logger.info('[Agent] discovery-based utility-server connect succeeded');
@@ -1887,6 +1909,18 @@ export abstract class BaseAgent implements AgentHandle {
     return this.identity.did;
   }
 
+  /**
+   * The self-resolving CONTACT VID this agent names itself by on the TSP wire: a
+   * long-form `did:peer:4` built from its own keys, which a peer resolves offline.
+   *
+   * This — not `getDid()` — is the identity a peer sees, and the key its
+   * relationship record uses, whenever `getDid()` is not itself self-resolving
+   * (`did:scid:vh` needs its rotation log, which a first contact cannot have).
+   */
+  getContactDid(): string {
+    return this.identity.contactDid ?? this.identity.did;
+  }
+
   getName(): string {
     return this.name;
   }
@@ -1922,6 +1956,9 @@ export abstract class BaseAgent implements AgentHandle {
       peerId: this.libp2pNode.peerId.toString(),
       multiaddrs: this.libp2pNode.getMultiaddrs().map(a => a.toString()),
       did: this.identity.did,
+      // The self-resolving contact VID: the only thing a peer can resolve about
+      // us before a relationship exists.
+      contactDid: this.identity.contactDid ?? this.identity.did,
     };
     // Sign the OUT-OF-BAND INTRODUCTION with the PQ root of trust when the
     // identity has one (G7e). This is exactly the high-value, long-lived,
@@ -1976,8 +2013,11 @@ export abstract class BaseAgent implements AgentHandle {
       throw new Error('Cannot connect to yourself — share this OOBI with a peer instead.');
     }
 
-    // The strict 4-item OOBI carries the peer's real DID; the stub is keyed by it.
-    const existing = this.store.get(this.identity.did, oobi.did);
+    // The OOBI carries the peer's IDENTITY DID and its self-resolving CONTACT VID.
+    // Relationship rows are keyed by the CONTACT VID — the only VID we can resolve
+    // — so the "already have a relationship" gate must look that up.
+    const peerContactDid = oobi.contactDid ?? oobi.did;
+    const existing = this.store.get(this.identity.did, peerContactDid);
     if (existing) {
       if (existing.direction === 'bidirectional' && existing.status === 'established') {
         const remoteDid = existing.remoteDid ?? oobi.did;
@@ -2108,7 +2148,7 @@ export abstract class BaseAgent implements AgentHandle {
         from: this.identity.did,
         name: this.getName?.() || null,
       }));
-      await this.manager.sendMessage(remoteDid, body);
+      await this.manager.sendConfidentialMessage(remoteDid, body);
       logger.info(`[Agent] ⚠ duplicate-connect notice SENT to ${remoteDid.slice(0, 24)}... (peer should show the popup)`);
     } catch (err) {
       logger.warn(`[Agent] duplicate-connect notice not delivered to ${remoteDid.slice(0, 24)}...: ${(err as Error)?.message}`);
@@ -2155,17 +2195,25 @@ export abstract class BaseAgent implements AgentHandle {
       }
     }
 
-    // Only emit an OOBI when the discovered peer carries BOTH a VID and a
-    // real DID (strict 4-item format). Without a real DID no strict OOBI is
-    // constructible; the peer introduces itself via its own OOBI/RFA.
+    // Only emit an OOBI when the discovered peer carries a VID, a real DID and a
+    // self-resolving CONTACT VID — without the last one we could not address an
+    // RFI it is able to verify (TSP 1.0 has no inline document). The peer
+    // introduces itself via its own OOBI/RFA otherwise.
     const discVid = discoveredPeer.vid;
-    if (!discVid || !discoveredPeer.did) return;
+    if (!discVid || !discoveredPeer.did || !discoveredPeer.contactDid) {
+      logger.info(
+        `[Agent] not inviting discovered peer ${discoveredPeer.peerId.slice(0, 12)}…: ` +
+        `no self-resolving contact VID advertised`,
+      );
+      return;
+    }
 
     const syntheticOobi = encodeOobi({
       cesrVid: discVid,
       peerId: discoveredPeer.peerId,
       multiaddrs: discoveredPeer.multiaddrs,
       did: discoveredPeer.did,
+      contactDid: discoveredPeer.contactDid,
     });
 
     await this.manager.sendRfi(syntheticOobi);
@@ -2419,7 +2467,7 @@ export abstract class BaseAgent implements AgentHandle {
     const { signPersonhoodChallenge } = await import('@p2p-trust-stack/core/services/verified-channel.js');
     const response = signPersonhoodChallenge(parsed.nonce, this.identity.signingKeyPair.secretKey, parsed.identityUuid);
     const payload = new TextEncoder().encode(JSON.stringify(response));
-    try { await this.manager.sendMessage(remoteDid, payload); } catch (err) {
+    try { await this.manager.sendConfidentialMessage(remoteDid, payload); } catch (err) {
       logger.error(`[Agent] Failed to send personhood response: ${(err as Error)?.message ?? err}`);
     }
   }
@@ -2598,7 +2646,9 @@ export abstract class BaseAgent implements AgentHandle {
       resolver: this.db!.resolver,
       identity: this.identity,
       sendMessage: async (remoteDid, body) => {
-        await this.manager!.sendMessage(remoteDid, body);
+        // Ceremony traffic carries VRCs and acknowledgements — content — so it is
+        // sealed like every other application message.
+        await this.manager!.sendConfidentialMessage(remoteDid, body);
       },
       onPromptToAcknowledge: (remoteDid, _fromDid) => {
         for (const handler of this.ceremonyPromptHandlers) {

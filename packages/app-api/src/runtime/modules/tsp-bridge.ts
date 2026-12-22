@@ -72,12 +72,15 @@ export class TspBridge {
     this.utilityServerDid = deps.utilityServerDid ?? null;
 
     // Wire the TSP client's send function to go through the relationship manager.
-    // Protocol messages are sent as TSP_GEN bodies via the established relationship.
+    // Protocol messages are sent as SEALED TSP_GEN bodies over the established
+    // relationship: coordinator operations, credential delivery and governance
+    // traffic all carry content, so they travel confidential (TSP 1.0 makes
+    // confidentiality the normal case, and it no longer depends on the transport
+    // being a Noise channel). The utility server's bridge unwraps the sealed
+    // payload and routes the protocol envelope to its handlers.
     this.tspClient.init(async (remoteDid: string, body: Uint8Array) => {
       if (!this.manager) throw new Error('TspBridge: not initialized');
-      // Send as a regular TSP_GEN message — the utility server's TSP bridge
-      // will detect the protocol envelope and route it to handlers.
-      await this.manager.sendMessage(remoteDid, body);
+      await this.manager.sendConfidentialMessage(remoteDid, body);
     });
 
     // A request that times out with no response means the cached connection to
@@ -368,7 +371,9 @@ export class TspBridge {
       if (result.protocol !== '__handled__' && this.manager) {
         try {
           const responseBody = encodeProtocolMessage(result);
-          await this.manager.sendMessage(remoteDid, responseBody);
+          // Seal the response, like the request: the pair is symmetric, and a
+          // response can carry a prepared transaction or a credential.
+          await this.manager.sendConfidentialMessage(remoteDid, responseBody);
         } catch (err) {
           logger.error(
             `[TspBridge] Failed to send ${result.protocol} response to ${remoteDid.slice(0, 12)}...:`,

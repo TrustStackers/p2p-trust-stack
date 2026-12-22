@@ -24,7 +24,7 @@
 
 import { createVtc } from '../vtc/vtc.js';
 import type { Ed25519KeyPair } from '../crypto/primitives.js';
-import type { Vid } from '../tsp/v3/types.js';
+import type { Vid } from '../tsp/wire/types.js';
 import type { VtcIdentity } from '../vtc/types.js';
 
 export interface CreateGenesisWitnessVtcParams {

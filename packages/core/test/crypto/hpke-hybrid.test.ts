@@ -18,11 +18,11 @@ import assert from 'node:assert/strict';
 import { generateX25519KeyPair, importHpkeKeyPair, importHpkePublicKey, hpkeBaseSeal, hpkeBaseOpen } from '../../src/crypto/primitives.js';
 import { generateMlKem768X25519KeyPair, MLKEM768_X25519_ENC_BYTES } from '../../src/crypto/pqc.js';
 import { hpkeHybridSeal, hpkeHybridOpen } from '../../src/crypto/ml-kem-x25519.js';
-import { tspSeal, tspOpen, TSP_HPKE_INFO, X25519_ENC_SIZE } from '../../src/tsp/v3/message.js';
+import { tspSeal, tspOpen, X25519_ENC_SIZE } from '../../src/tsp/wire/index.js';
 
 const ALICE = 'did:peer:4zQmUL61Nc1F7ioiKxHNqwnJXX4srh';
 const BOB = 'did:peer:4zQmZmA0sG7j1ewTjXjtdwujik33CE2cMbYSPagpMiYnt1A';
-const INFO = TSP_HPKE_INFO;
+const INFO = new TextEncoder().encode('YTSP-');
 const AAD = new TextEncoder().encode('confidential aad');
 const BODY = new TextEncoder().encode('post-quantum confidential body');
 
@@ -77,43 +77,41 @@ test('a classical cipher cannot be opened with the hybrid KEM', async () => {
   );
 });
 
-test('TSP: a hybrid-sealed CONFIDENTIAL payload is decoded with hpkeEncSize = 1120', async () => {
+test('TSP: a hybrid-sealed payload opens, and the KEM is discovered rather than assumed', async () => {
   const { generateEd25519KeyPair } = await import('../../src/crypto/primitives.js');
   const senderEd = generateEd25519KeyPair();
   const recipientKem = generateMlKem768X25519KeyPair();
 
-  const { enc, ciphertext } = await hpkeHybridSeal(recipientKem.publicKey, BODY, INFO, AAD);
-  const sealed = tspSeal({
+  const sealed = await tspSeal({
     vidSender: ALICE,
     vidReceiver: BOB,
-    payload: { type: 'TSP_GEN_CONFIDENTIAL', enc, ciphertext },
+    payload: { type: 'TSP_GEN', body: BODY },
     signingSecretKey: senderEd.secretKey,
+    seal: { recipientKemKey: recipientKem.publicKey },
   });
 
-  // Correct KEM size → the payload decodes and opens.
-  const envelope = tspOpen({
-    message: sealed,
-    senderPublicKey: senderEd.publicKey,
-    hpkeEncSize: MLKEM768_X25519_ENC_BYTES,
-  });
-  assert.equal(envelope.payload.type, 'TSP_GEN_CONFIDENTIAL');
-  const p = envelope.payload as { enc: Uint8Array; ciphertext: Uint8Array };
-  assert.deepEqual(p.enc, enc);
-  const opened = await hpkeHybridOpen(recipientKem.secretKey, p.enc, p.ciphertext, INFO, AAD, recipientKem.publicKey);
-  assert.deepEqual(opened, BODY);
+  // Whatever the receiver EXPECTS, the AEAD decides: both orders open the same
+  // message, and either way it reports the hybrid KEM.
+  for (const expectHybrid of [true, false]) {
+    const envelope = await tspOpen({
+      message: sealed,
+      senderPublicKey: senderEd.publicKey,
+      decryption: { hybridKemKeyPair: recipientKem, expectHybrid },
+    });
+    assert.equal(envelope.confidential, true);
+    assert.equal(envelope.kem, 'hybrid');
+    assert.deepEqual((envelope.payload as { body: Uint8Array }).body, BODY);
+  }
 
-  // Wrong (default) KEM size → tspOpen assumes a 32-byte `enc` and decodes
-  // structurally, but that split can NEVER open. Note deliberately what the guard
-  // does and does not catch: it rejects a cipher too SHORT to hold the assumed
-  // key, while a long hybrid cipher is indistinguishable by length from
-  // "32-byte enc + long ciphertext" — which is precisely why the receiver tries
-  // both KEMs and lets the AEAD tag decide instead of trusting a length heuristic.
-  const wrong = tspOpen({ message: sealed, senderPublicKey: senderEd.publicKey });
-  const wp = wrong.payload as { enc: Uint8Array; ciphertext: Uint8Array };
-  assert.notDeepEqual(wp.enc, enc, 'the assumed split does not match the real encapsulated key');
-  assert.equal(wp.enc.length, X25519_ENC_SIZE);
+  // A hybrid cipher cannot be opened by the classical key alone.
+  const { generateX25519KeyPair } = await import('../../src/crypto/primitives.js');
+  const classicalOnly = generateX25519KeyPair();
   await assert.rejects(
-    () => hpkeHybridOpen(recipientKem.secretKey, wp.enc, wp.ciphertext, INFO, AAD, recipientKem.publicKey),
-    'the wrongly-split cipher cannot be opened',
+    () => tspOpen({
+      message: sealed,
+      senderPublicKey: senderEd.publicKey,
+      decryption: { agreementKeyPair: classicalOnly },
+    }),
+    'no X25519 key opens a hybrid-sealed payload',
   );
 });

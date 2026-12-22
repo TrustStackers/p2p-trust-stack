@@ -1,6 +1,6 @@
 {
   "name": "@p2p-trust-stack/core",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "P2P Trust Stack core — libp2p-based Trust Spanning Protocol (TSP), decentralized DID creation/rotation, an encrypted SQLite keystore, relationships/OOBI, Verified Trust Communities (VTCs) and verifiable credentials.",
   "type": "module",
   "license": "(GPL-3.0-only OR LicenseRef-TrustStackers-Commercial)",
@@ -43,8 +43,8 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "clean": "rm -rf dist",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "prepublishOnly": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --conditions=development --experimental-strip-types --loader ./test-loader.mjs --test 'test/*.test.ts' 'test/**/*.test.ts' 'test/**/**/*.test.ts'",

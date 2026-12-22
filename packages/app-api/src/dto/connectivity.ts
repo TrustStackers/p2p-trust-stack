@@ -106,6 +106,14 @@ export interface VtnOptionDto {
   peerId: string;
   /** The server's real DID — required for the strict 4-item OOBI. */
   did: string;
+  /**
+   * The server's self-resolving CONTACT VID (long-form `did:peer:4`).
+   *
+   * This is the only VID an agent can resolve before meeting the server (TSP 1.0
+   * has no field for a sender to hand over its document), so a server that does
+   * not publish one cannot be joined.
+   */
+  contactDid?: string;
   /** The server's CESR-encoded Slot-A VID (peer ID as a fallback). */
   vid: string;
   /** The server's advertised dial addresses. */

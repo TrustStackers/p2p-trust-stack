@@ -23,7 +23,7 @@ import { generateEd25519KeyPair } from '../../src/crypto/primitives.js';
 import { cesrEncode, CESR_CODES } from '../../src/crypto/cesr.js';
 import { buildVtcInvite, parseVtcInvite, packInvitePeerField } from '../../src/relationship/vtc-invite.js';
 import { verifyRfiDigest } from '../../src/relationship/handshake-verify.js';
-import { computeSaidDigest } from '../../src/tsp/v3/message.js';
+import { computeSaidDigest } from '../../src/tsp/wire/payload.js';
 
 const COMMUNITY_DID = 'did:peer:4zCommunityDidPlaceholder';
 const SERVER_DID = 'did:scid:vh:1:zUtilityServer';
@@ -131,8 +131,15 @@ test('an invite RFI built from the legacy token is REFUSED; one from connectionO
   const viaLegacy = verifyRfiDigest({
     vidSender: AGENT_DID,
     localDid: SERVER_DID,
+    payloadVidSender: AGENT_DID,
     nonce: NONCE,
-    digest: computeSaidDigest('RFI', AGENT_DID, legacyDid, { nonce: NONCE }),
+    digest: computeSaidDigest({
+      kind: 'RFI',
+      vidSender: AGENT_DID,
+      vidReceiver: legacyDid,
+      payloadVidSender: AGENT_DID,
+      nonce: NONCE,
+    }),
     receiverVid: legacyDid,
   });
   assert.equal(viaLegacy.ok, false, 'a community-addressed invite cannot be answered by the server');
@@ -141,9 +148,16 @@ test('an invite RFI built from the legacy token is REFUSED; one from connectionO
   // Addressed via the connection OOBI, the same invite verifies.
   const viaConnection = verifyRfiDigest({
     vidSender: AGENT_DID,
-    localDid: SERVER_DID,
+    localDid: modernDid,
+    payloadVidSender: AGENT_DID,
     nonce: NONCE,
-    digest: computeSaidDigest('RFI', AGENT_DID, modernDid, { nonce: NONCE }),
+    digest: computeSaidDigest({
+      kind: 'RFI',
+      vidSender: AGENT_DID,
+      vidReceiver: modernDid,
+      payloadVidSender: AGENT_DID,
+      nonce: NONCE,
+    }),
     receiverVid: modernDid,
   });
   assert.deepEqual(viaConnection, { ok: true });

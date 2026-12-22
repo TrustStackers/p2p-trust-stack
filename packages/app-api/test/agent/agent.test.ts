@@ -309,14 +309,13 @@ test('Agent.generateOobi: returns a valid CESR-encoded OOBI after start', async 
     const oobi = agent.generateOobi();
     assert.ok(typeof oobi === 'string', 'OOBI must be a string');
     assert.ok(oobi.length > 0, 'OOBI must be non-empty');
-    // CESR group frame: `-TA` plus a count code. An UNSIGNED OOBI (4 items:
-    // vid, peerId, multiaddrs, did) is `-TAE`; a SIGNED one appends the ML-DSA-65
-    // signature as a 5th item, so it is `-TAF`. This assertion used to demand
-    // `-TAE` — i.e. it pinned the UNSIGNED form as the contract, which is how the
-    // missing PQ persistence stayed invisible.
+    // CESR group frame: `-TA` plus a count code. The OOBI now carries FIVE body
+    // items (vid, peerId, multiaddrs, did, contactDid), so an UNSIGNED frame is
+    // `-TAF` and a SIGNED one appends the ML-DSA-65 signature as a 6th item and
+    // is `-TAG`. The contact VID is what a peer resolves on first contact.
     assert.ok(
-      oobi.startsWith('-TAF'),
-      `a PQ-provisioned agent must emit the 5-item signed OOBI frame, got "${oobi.slice(0, 8)}"`,
+      oobi.startsWith('-TAG'),
+      `a PQ-provisioned agent must emit the 6-item OOBI frame (5 body items + signature), got "${oobi.slice(0, 8)}"`,
     );
 
     // H4: the introduction must actually be SIGNED. The DID document published a
@@ -360,6 +359,15 @@ test('Agent.generateOobi: throws if agent not started', async () => {
 // ---------------------------------------------------------------------------
 // Test: Full RFI/RFA handshake between two real agents
 // ---------------------------------------------------------------------------
+
+// Two-agent handshakes.
+//
+// TSP 1.0 tells a receiver to RESOLVE the sender's VID, and these agents use
+// `did:scid:vh` identity DIDs, which need that DID's rotation log. So each agent
+// also derives a self-resolving CONTACT VID (a long-form did:peer:4 built from
+// its own keys) and names itself by that in the envelope — see
+// `deriveContactDid`. A peer resolves it offline, with no resolver and no network,
+// which is what makes a first contact work with no utility server.
 
 test('Agent: full RFI/RFA handshake between two real agents', async () => {
   const { registry: regA, cleanup: cleanA } = makeTempRegistry();
@@ -448,12 +456,15 @@ test('Agent: plain message exchange (TSP_GEN) after handshake', async () => {
     assert.equal(receivedByB.length, 1, 'B must receive exactly 1 message from A');
     assert.equal(receivedByB[0].body, 'Hello from A!', 'B must receive correct message body');
     assert.equal(receivedByB[0].confidential, false, 'plain message must have confidential=false');
-    assert.equal(receivedByB[0].remoteDid, agentA.getDid(), 'B must see A as sender');
+    // The sender a peer sees is the CONTACT VID (a self-resolving did:peer:4),
+    // which is what the relationship record is keyed by — not the did:scid:vh
+    // identity DID, which a peer cannot resolve on first contact.
+    assert.equal(receivedByB[0].remoteDid, agentA.getContactDid(), 'B must see A as sender (contact VID)');
 
     assert.equal(receivedByA.length, 1, 'A must receive exactly 1 message from B');
     assert.equal(receivedByA[0].body, 'Hello from B!', 'A must receive correct message body');
     assert.equal(receivedByA[0].confidential, false, 'plain message must have confidential=false');
-    assert.equal(receivedByA[0].remoteDid, agentB.getDid(), 'A must see B as sender');
+    assert.equal(receivedByA[0].remoteDid, agentB.getContactDid(), 'A must see B as sender (contact VID)');
   } finally {
     await agentA.stop();
     await agentB.stop();
@@ -598,7 +609,9 @@ test('Agent: re-paste OOBI for an already-verified relationship throws Relations
 
     // Simulate a fully completed ceremony (VRCs minted + exchanged): both
     // sides would be personhood 'verified'.
-    setPersonhoodVerified(dirA, 'alice', agentA.getDid(), agentB.getDid());
+    // The relationship row is keyed by A's IDENTITY DID locally, and by B's
+    // CONTACT VID remotely (the only VID A can resolve for B).
+    setPersonhoodVerified(dirA, 'alice', agentA.getDid(), agentB.getContactDid());
     assert.equal(
       agentA.getRelationship(agentB.getVid())?.personhoodStatus,
       'verified',
@@ -763,8 +776,8 @@ test('Agent: pure peer-to-peer personhood ceremony completes with NO utility ser
 
     // Both mirrors must reach 'verified' — mutual ack + each VRC exchanged with
     // the peer, with no server involved.
-    await waitForPersonhoodVerified(agentA, agentB.getVid());
-    await waitForPersonhoodVerified(agentB, agentA.getVid());
+    await waitForPersonhoodVerified(agentA, agentB.getContactDid());
+    await waitForPersonhoodVerified(agentB, agentA.getContactDid());
 
     const statusA = await agentA.getCeremonyStatus!(agentB.getVid());
     const statusB = await agentB.getCeremonyStatus!(agentA.getVid());
@@ -806,13 +819,13 @@ test('Agent: pure peer-to-peer personhood ceremony completes with NO utility ser
       1,
       `A must fire onCeremonyComplete exactly once (got ${completionsA.length})`,
     );
-    assert.equal(completionsA[0], agentB.getDid(), 'A\'s completion signal must name B');
+    assert.equal(completionsA[0], agentB.getContactDid(), 'A\'s completion signal must name B (contact VID)');
     assert.equal(
       completionsB.length,
       1,
       `B must fire onCeremonyComplete exactly once (got ${completionsB.length})`,
     );
-    assert.equal(completionsB[0], agentA.getDid(), 'B\'s completion signal must name A');
+    assert.equal(completionsB[0], agentA.getContactDid(), 'B\'s completion signal must name A (contact VID)');
 
     // A completed ceremony is chat-ready on both sides.
     assert.equal(

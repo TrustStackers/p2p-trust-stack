@@ -42,7 +42,7 @@ const transport = new Libp2pTransport(node);
 | `@p2p-trust-stack/core/crypto` | Ed25519/X25519, SHA-256, Blake2b, HKDF, HPKE-Auth, CESR codec, post-quantum (ML-KEM / ML-DSA) |
 | `@p2p-trust-stack/core/did` | `did:peer:4` and `did:scid:vh` create/resolve, rotation, witness attestation, name resolution |
 | `@p2p-trust-stack/core/keystore` | SQLite + AES-256-GCM + Argon2id encrypted keystore |
-| `@p2p-trust-stack/core/tsp` | TSP v3 message seal/open (GEN, RFI, RFA, RFD, CONFIDENTIAL) |
+| `@p2p-trust-stack/core/tsp` | TSP 1.0 message seal/open (GEN, CTL, RFI, RFA, RFD, PAD — signed-only or sealed) |
 | `@p2p-trust-stack/core/transport` | `TspTransport` interface + libp2p adapter, bootstrap client, relay health |
 | `@p2p-trust-stack/core/relationship` | Relationship manager/store, OOBI, RFI/RFA ceremony, VRC minting |
 | `@p2p-trust-stack/core/vtc` | VTC/VRC types, codec, store |
@@ -68,8 +68,8 @@ const { did, didDocument } = createDidPeer4();
 import { SqliteKeyStore } from '@p2p-trust-stack/core/keystore';
 const store = new SqliteKeyStore('/path/p2pts-keystore.db');
 
-// TSP message seal/open
-import { tspSeal, tspOpen } from '@p2p-trust-stack/core/tsp/v3';
+// TSP 1.0 message seal/open
+import { tspSeal, tspOpen } from '@p2p-trust-stack/core/tsp/wire';
 ```
 
 ## Logging
