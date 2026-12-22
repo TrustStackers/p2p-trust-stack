@@ -140,6 +140,11 @@ export function groupVtnOptions(peers: readonly DiscoveredPeer[]): VtnOptionDto[
       ...(peer.vtnName ? { vtnName: peer.vtnName } : {}),
       peerId: peer.peerId,
       did: peer.did,
+      // TSP 1.0: `connectVtn()` builds its OOBI from this, and refuses to dial a
+      // server that advertises none (there is no way to obtain its keys on first
+      // contact). Dropping it here — while the discovery payload DOES carry it —
+      // makes every join fail before a single dial is attempted.
+      ...(peer.contactDid ? { contactDid: peer.contactDid } : {}),
       // `vid` is the permanent CESR Slot-A key (survives a did:scid:vh log roll);
       // `peerId` is only a fallback for a server that registered without a VID.
       vid: peer.vid || peer.peerId,
