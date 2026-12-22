@@ -14,6 +14,7 @@ import { UtilityServerUnavailableError } from '../errors.js';
 import {
   describeConnectivityFailure,
   type ConnectivityFailureKind,
+  type ConnectivityStatus,
 } from '@p2p-trust-stack/core/transport/relay-health.js';
 import {
   buildDialCandidates,
@@ -170,6 +171,33 @@ export function groupVtnOptions(peers: readonly DiscoveredPeer[]): VtnOptionDto[
   return [...byKey.values()].sort((a, b) => a.vtnKey.localeCompare(b.vtnKey));
 }
 
+/**
+ * Narrow a live runtime snapshot into the JSON-safe wire DTO.
+ *
+ * `relay.bytesRemaining` is a `bigint` — libp2p's own type for a relay grant —
+ * and `JSON.stringify` THROWS on one. Fastify turned that into
+ * `500 Do not know how to serialize a BigInt` on `GET /api/bootstrap/status`,
+ * i.e. the status endpoint failed precisely when the agent held a relay grant
+ * (and therefore whenever an operator needed it). See `RelayHealthSnapshotDto`.
+ */
+function toConnectivityDto(status: ConnectivityStatus): ConnectivityStatusDto {
+  const { relay } = status;
+  return {
+    ...status,
+    relay: {
+      ...relay,
+      // The bigint lives per connection, in `relayed[]` — not on the snapshot.
+      relayed: relay.relayed.map((connection) => {
+        const { bytesRemaining, ...rest } = connection;
+        return {
+          ...rest,
+          ...(bytesRemaining != null ? { bytesRemaining: Number(bytesRemaining) } : {}),
+        };
+      }),
+    },
+  };
+}
+
 /** Build the `connectivity` domain over a stack context. */
 export function createConnectivityApi(ctx: DomainContext): ConnectivityApi {
   /**
@@ -181,7 +209,7 @@ export function createConnectivityApi(ctx: DomainContext): ConnectivityApi {
    */
   function announceConnectionChanged(): void {
     const agent = ctx.getAgent();
-    const status: ConnectivityStatusDto | undefined = agent?.getConnectivityStatus?.();
+    const status: ConnectivityStatus | undefined = agent?.getConnectivityStatus?.();
     if (!status) return;
     ctx.bus.emit('connection.changed', {
       layer: status.layer,
@@ -228,7 +256,8 @@ export function createConnectivityApi(ctx: DomainContext): ConnectivityApi {
 
     async status(): Promise<BootstrapStatusDto> {
       const agent = requireAgent(ctx, 'read bootstrap status');
-      const connectivity = agent.getConnectivityStatus?.();
+      const raw = agent.getConnectivityStatus?.();
+      const connectivity = raw ? toConnectivityDto(raw) : undefined;
       return {
         connected: agent.isBootstrapConnected(),
         relayAddr: agent.getBootstrapRelayAddr(),

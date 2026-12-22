@@ -7,7 +7,11 @@
  * Same rule as `dto/identity.ts`: explicit fields, no index signature. Service results that are already
  * purpose-built (not table rows) are aliased with a note rather than re-declared.
  */
-import type { ConnectivityStatus } from '@p2p-trust-stack/core/transport/relay-health.js';
+import type {
+  ConnectivityStatus,
+  RelayConnectionInfo,
+  RelayHealthSnapshot,
+} from '@p2p-trust-stack/core/transport/relay-health.js';
 import type { ConnectivityFailureKind } from '@p2p-trust-stack/core/transport/relay-health.js';
 import type { DiscoveredPeer } from '@p2p-trust-stack/core/transport/bootstrap-client.js';
 import type { NetworkProfile } from '@p2p-trust-stack/core/platform/network-detect.js';
@@ -36,12 +40,35 @@ export interface ReadyDto {
 }
 
 /**
+ * One live relayed connection, as it goes on the wire.
+ *
+ * ALIAS-WITH-ONE-CHANGE: `bytesRemaining` is a **`bigint`** in the runtime
+ * snapshot (libp2p exposes relay limits that way) and `JSON.stringify` THROWS on
+ * one. That turned `GET /api/bootstrap/status` into
+ * `500 Do not know how to serialize a BigInt` whenever the agent held a relay
+ * grant — i.e. exactly when an operator needs that endpoint. The value is a byte
+ * COUNT and fits a double, so it is narrowed to `number` here rather than
+ * changing core's public type (core's own tests assert the bigint).
+ */
+export type RelayConnectionInfoDto = Omit<RelayConnectionInfo, 'bytesRemaining'> & {
+  bytesRemaining?: number;
+};
+
+/** The relay snapshot as it goes on the wire — see {@link RelayConnectionInfoDto}. */
+export type RelayHealthSnapshotDto = Omit<RelayHealthSnapshot, 'relayed'> & {
+  relayed: RelayConnectionInfoDto[];
+};
+
+/**
  * The live, layer-aware connectivity view.
  *
- * ALIAS: the runtime's purpose-built `ConnectivityStatus` (derived from observable inputs, not read from a
- * table). Its `relay` field is a nested snapshot type; flattening is not worth the drift risk today.
+ * ALIAS-WITH-ONE-CHANGE: the runtime's purpose-built `ConnectivityStatus`
+ * (derived from observable inputs, not read from a table), with its nested
+ * `relay.relayed[]` grants narrowed to JSON-safe numbers.
  */
-export type ConnectivityStatusDto = ConnectivityStatus;
+export type ConnectivityStatusDto = Omit<ConnectivityStatus, 'relay'> & {
+  relay: RelayHealthSnapshotDto;
+};
 
 /**
  * A peer discovered through the bootstrap server.
