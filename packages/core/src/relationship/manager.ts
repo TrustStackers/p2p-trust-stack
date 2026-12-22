@@ -205,9 +205,28 @@ export class RelationshipManager {
     return parts.length > 3 ? parts.slice(0, 3).join(':') : did;
   }
 
-  /** The VID to name for a peer on the wire: the long form until a relationship exists. */
+  /**
+   * The VID to name for a peer on the wire.
+   *
+   * A long-form `did:peer:4` is SELF-CERTIFYING: a receiver resolves our keys
+   * straight from the VID, with no prior state. Its short form carries only the
+   * hash, so it is resolvable ONLY by a peer that has aliased that exact string —
+   * and the utility server does not: it stores the document under the REAL
+   * `did:scid:vh`, and its addressee check (`localVids()`) accepts only its real
+   * DID and the long-form contact VID.
+   *
+   * Shortening an established relationship's VID therefore broke BOTH halves of
+   * every post-handshake frame: the server could not resolve the sender
+   * ("sender VID … is not a peer4 DID and its document is not stored — dropping")
+   * and would not have recognised the short receiver form either. The handshake
+   * itself always worked, because `sendRfi` names the long form directly — which
+   * is exactly the asymmetry that made this look like a name-service failure.
+   *
+   * Keep the long form. The bytes it costs are the price of a receiver being able
+   * to verify us without having aliased us first.
+   */
   private wireVidFor(did: string, established: boolean): string {
-    return established ? this.shortDid(did) : did;
+    return established && !isLongFormPeer4(did) ? this.shortDid(did) : did;
   }
 
   /**
