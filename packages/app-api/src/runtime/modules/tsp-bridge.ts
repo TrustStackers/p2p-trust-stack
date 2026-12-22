@@ -149,13 +149,30 @@ export class TspBridge {
     }
 
     logger.info(
-      `[TspBridge] Connecting to utility server via OOBI: vid=${oobi.cesrVid.slice(0, 12)}... peerId=${oobi.peerId.slice(0, 12)}... did=${(oobi.did ?? 'MISSING').slice(0, 24)}`,
+      `[TspBridge] Connecting to utility server via OOBI: vid=${oobi.cesrVid.slice(0, 12)}... peerId=${oobi.peerId.slice(0, 12)}... did=${(oobi.did ?? 'MISSING').slice(0, 24)}... contact=${(oobi.contactDid ?? 'none').slice(0, 24)}`,
     );
+
+    // ── WHICH KEY A RELATIONSHIP IS STORED UNDER ──────────────────────────
+    // `RelationshipManager.sendRfi` keys the outbound row on the peer's CONTACT
+    // VID, not its identity DID: `remoteDid = oobi.contactDid ?? oobi.did` (TSP
+    // 1.0 addresses the contact VID, and that self-resolving document is what the
+    // invite is sealed to).
+    //
+    // `connect()` used `oobi.did` here, so it looked up — and then WAITED 30 s on
+    // — a key no row is ever written under. The handshake actually completed (the
+    // row reaches bidirectional under the contact VID when the RFA arrives) and
+    // the agent still reported "timed out waiting for bidirectional relationship",
+    // re-driving a duplicate invite on every reconnect tick.
+    //
+    // Every other lookup in this class (`getRelationship(this.utilityServerDid)`)
+    // already assumes `utilityServerDid` IS that stored key, so the contact VID is
+    // the correct value throughout.
+    const remoteKey = oobi.contactDid ?? oobi.did;
 
     // Check if a relationship already exists (e.g., from a previous session).
     // If it's already bidirectional, we're done. If it's pending, wait for it
     // to complete rather than trying to create a duplicate.
-    const existing = this.manager.getRelationship(oobi.did);
+    const existing = this.manager.getRelationship(remoteKey);
     if (existing) {
       if (existing.direction === 'bidirectional' && existing.status === 'established') {
         // ── Update transport if the peer ID changed (utility server restart) ──
@@ -169,7 +186,7 @@ export class TspBridge {
           logger.info(
             `[TspBridge] ⚠ utility server peer ID changed: stored=${storedPeerId.slice(0, 12)}... → current=${oobi.peerId.slice(0, 12)}... (server restarted?)`,
           );
-          this.manager.updateTransport(oobi.did, {
+          this.manager.updateTransport(remoteKey, {
             peerId: oobi.peerId,
             multiaddrs: oobi.multiaddrs,
           });
@@ -179,11 +196,11 @@ export class TspBridge {
         // as 'organization' (e.g., a previous session), update the remote
         // identity's subject_kind so it is correctly filtered from chat UI.
         if (this.manager.updateRemoteSubjectKind) {
-          this.manager.updateRemoteSubjectKind(oobi.did, 'organization');
+          this.manager.updateRemoteSubjectKind(remoteKey, 'organization');
         }
-        this.utilityServerDid = oobi.did;
+        this.utilityServerDid = remoteKey;
         this.connected = true;
-        return oobi.did;
+        return remoteKey;
       }
       // A pending row is NOT always "in flight". If its whole handshake window
       // has already elapsed, nothing will ever complete it — and while it exists
@@ -205,16 +222,16 @@ export class TspBridge {
       // a utility server that has restarted has a new peer ID.
       if (this.isStalePendingOutbound(existing)) {
         logger.warn(
-          `[TspBridge] stale outbound-pending relationship with ${oobi.did.slice(0, 24)}… ` +
+          `[TspBridge] stale outbound-pending relationship with ${remoteKey.slice(0, 24)}… ` +
           `(started ${Math.round(Date.now() / 1000 - existing.createdAt)}s ago, never completed) ` +
           `— clearing it and re-sending the RFI instead of waiting for it.`,
         );
-        this.manager.removeRelationship(oobi.did);
+        this.manager.removeRelationship(remoteKey);
       } else {
         // Relationship exists but not yet bidirectional — wait for it. This is a
         // row YOUNGER than one handshake window: an RFA may genuinely be on its
         // way, and re-sending now would only duplicate the RFI.
-        const serverDid = await this.waitForBidirectional(oobi.did, HANDSHAKE_TIMEOUT_MS);
+        const serverDid = await this.waitForBidirectional(remoteKey, HANDSHAKE_TIMEOUT_MS);
         this.utilityServerDid = serverDid;
         this.connected = true;
         return serverDid;
@@ -226,8 +243,9 @@ export class TspBridge {
     // This tags the relationship so chat UI can filter it out.
     await this.manager.sendRfi(this.utilityServerOobi, 'organization');
 
-    // Wait for the relationship to become bidirectional (polling with timeout)
-    const serverDid = await this.waitForBidirectional(oobi.did, HANDSHAKE_TIMEOUT_MS);
+    // Wait for the relationship to become bidirectional (polling with timeout).
+    // `remoteKey` — the contact VID — is the key the manager stored the row under.
+    const serverDid = await this.waitForBidirectional(remoteKey, HANDSHAKE_TIMEOUT_MS);
 
     this.utilityServerDid = serverDid;
     this.connected = true;

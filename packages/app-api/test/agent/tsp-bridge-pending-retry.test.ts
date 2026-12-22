@@ -198,6 +198,66 @@ test('TspBridge.connect: a FRESH pending row is waited for, never cleared or re-
   assert.equal(rfiSends, 0, 'a row younger than the window must not be re-sent');
 });
 
+// ---------------------------------------------------------------------------
+// TSP 1.0 — the row is keyed on the CONTACT VID, so the lookup must use it too
+// ---------------------------------------------------------------------------
+
+const CONTACT_DID = 'did:peer:4zContactExample:zSelfResolvingDocument';
+
+/**
+ * An OOBI carrying a contact VID. `RelationshipManager.sendRfi` stores its
+ * outbound row under `oobi.contactDid ?? oobi.did`, so this is the key
+ * `connect()` must read and wait on.
+ */
+const CONTACT_OOBI = encodeOobi({
+  cesrVid: cesrEncode(CESR_CODES.ED25519_PUBLIC_KEY, new Uint8Array(32)),
+  peerId: SERVER_PEER_ID,
+  multiaddrs: ['/ip4/127.0.0.1/tcp/4003'],
+  did: SERVER_DID,
+  contactDid: CONTACT_DID,
+});
+
+test('TspBridge.connect: finds the relationship under the CONTACT VID, not the identity DID', async () => {
+  const lookedUp: string[] = [];
+  let rfiSends = 0;
+
+  const manager = {
+    getRelationship: (did: string) => {
+      lookedUp.push(did);
+      // The row exists ONLY under the contact VID — exactly what the store does
+      // for a TSP 1.0 invite.
+      return did === CONTACT_DID
+        ? ({ ...establishedRecord(), remoteDid: CONTACT_DID } as RelationshipRecord)
+        : undefined;
+    },
+    updateRemoteSubjectKind: () => {},
+    updateTransport: () => {},
+    removeRelationship: () => {},
+    sendRfi: async () => {
+      rfiSends += 1;
+    },
+  } as unknown as RelationshipManager;
+
+  const tspClient = {
+    init: () => {},
+    setRequestTimeoutHook: () => {},
+  } as unknown as TspClientModule;
+
+  const bridge = new TspBridge();
+  bridge.init({ manager, tspClient, utilityServerOobi: CONTACT_OOBI });
+
+  const did = await bridge.connect();
+
+  // The regression: looking up `oobi.did` here found nothing, so connect() sent a
+  // duplicate invite and then burned the full 30 s waiting on a key no row is
+  // ever stored under — while the relationship was already established.
+  assert.deepEqual(lookedUp, [CONTACT_DID], 'the row must be looked up by contact VID');
+  assert.equal(did, CONTACT_DID, 'connect must return the stored key');
+  assert.equal(rfiSends, 0, 'an established relationship must not be re-invited');
+  assert.equal(bridge.isConnected(), true);
+  assert.equal(bridge.getUtilityServerDid(), CONTACT_DID, 'utilityServerDid IS the store key');
+});
+
 test('TspBridge.connect: an already-established relationship short-circuits (no RFI, no clearing)', async () => {
   const removed: string[] = [];
   let rfiSends = 0;
