@@ -199,6 +199,10 @@ test('createRemoteVta aliases the peer contact VID onto the real-DID identity (n
   assert.ok(resolved, 'the contact VID must resolve to an identity');
   assert.equal(resolved.uuid, identity.uuid, 'the contact VID resolves to the REAL identity, not the stale one');
   assert.notEqual(resolved.uuid, staleUuid);
+  // The stale identity is linked to its replacement so ceremony admin resolution
+  // can follow it.
+  const staleRow = raw.prepare('SELECT superseded_by FROM identities WHERE uuid = ?').get(staleUuid) as { superseded_by: string | null } | undefined;
+  assert.equal(staleRow?.superseded_by, identity.uuid, 'the stale identity records its replacement');
 });
 
 // ---------------------------------------------------------------------------

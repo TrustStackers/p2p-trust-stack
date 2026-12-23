@@ -487,16 +487,11 @@ async function reconcileContactDidAlias(
       did: realDid,
       didDocument: didDocument as DidDocument,
     });
-    // The current identity already aliases the contact VID → done.
-    const owned = await db.get<{ uuid: string }>(
-      'SELECT uuid FROM did_documents WHERE identity_uuid = ? AND did = ?',
-      identityUuid, contactDid,
-    );
-    if (owned) return;
 
-    // A DIFFERENT identity holds the contact VID (created by the relationship
-    // path before this peer pushed). Supersede its alias so lookups by the
-    // contact VID resolve to the CURRENT identity — the push is authoritative.
+    // Supersede any OTHER identity that holds this contact VID — a relationship
+    // stub the peer's counterpart created AFTER our last push. This MUST run
+    // even when we already alias the contact VID (owned check below), otherwise
+    // a fresh stub is never linked and ceremony admin resolution can't follow it.
     const stale = await db.get<{ uuid: string; identity_uuid: string }>(
       'SELECT uuid, identity_uuid FROM did_documents WHERE did = ? AND identity_uuid <> ?',
       contactDid, identityUuid,
@@ -510,6 +505,13 @@ async function reconcileContactDidAlias(
         identityUuid, stale.identity_uuid,
       );
     }
+
+    // The current identity already aliases the contact VID → done.
+    const owned = await db.get<{ uuid: string }>(
+      'SELECT uuid FROM did_documents WHERE identity_uuid = ? AND did = ?',
+      identityUuid, contactDid,
+    );
+    if (owned) return;
 
     await didDocumentsRepo.create(db, {
       identityUuid,
