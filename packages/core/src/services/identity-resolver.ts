@@ -421,7 +421,131 @@ export class IdentityResolver {
     // co-admin checklist rely on to resolve the peer's display name.
     this.upsertRemotePublicKeys(uuid, didDoc.uuid, documentJson, record.publicKeys);
 
+    // Foundational re-key: fold any contact-VID stub identity that shares this
+    // peer's live Ed25519 key onto the REAL identity we just upserted. The TSP
+    // wire names a peer by its self-resolving contact VID, so relationships
+    // formed during the handshake are keyed to a nameless stub
+    // (didToUuid(contactVid)); the real identity (with the name) is only learned
+    // here. Until the stub is folded in, the co-admin checklist and the trust
+    // graph keep showing the nameless stub (CESR fallback / a bare `Peer #`).
+    this.reconcileContactVidStubs(uuid, record.publicKeys?.ed25519);
+
     return { identityUuid: uuid, didDocumentUuid: didDoc.uuid };
+  }
+
+  /**
+   * Re-point every reference to a peer's contact-VID stub onto its real identity.
+   *
+   * A handshake relationship is keyed by the peer's contact VID (long-form
+   * `did:peer:4`), which creates a stub identity row with no name. The real
+   * identity (UUIDv5 of the real `did:scid:vh`, carrying the name) is learned
+   * when the peer's identity record arrives (VRC `store_remote_vrc` / identity
+   * copy). Both rows publish the SAME Ed25519 key, so a stub is located by key.
+   *
+   * For each matching stub this:
+   *  1. re-points `relationships` (local/remote) from the stub to the real uuid;
+   *  2. re-points VRC `credentials` (issuer/subject) off the stub;
+   *  3. folds the stub's `did_documents` (the contact VID) under the real
+   *     identity as a secondary, relationship-scoped document;
+   *  4. retires the stub with a `superseded_by` link (so ceremony admin
+   *     resolution can still follow it).
+   *
+   * A failure here must never abort the VRC store, so it is wrapped.
+   */
+  private reconcileContactVidStubs(realUuid: string, liveEd25519?: string): void {
+    if (!liveEd25519) return;
+    let bytes: Buffer;
+    try {
+      bytes = Buffer.from(liveEd25519, 'base64');
+    } catch {
+      return;
+    }
+    if (bytes.length === 0) return;
+
+    let stubs: Array<{ uuid: string }> = [];
+    try {
+      stubs = this.db.prepare(
+        `SELECT s.uuid FROM identities s
+           JOIN keys k ON k.identity_uuid = s.uuid
+            AND k.key_type = 'ed25519' AND k.rotation_version = 0
+          WHERE k.public_key = ? AND s.uuid <> ?`,
+      ).all(bytes, realUuid) as Array<{ uuid: string }>;
+    } catch {
+      return;
+    }
+
+    for (const stub of stubs) {
+      const stubUuid = stub.uuid;
+      try {
+        // 1. Relationships → real identity.
+        const rels = this.db.prepare(
+          `SELECT uuid, local_identity_uuid, remote_identity_uuid
+             FROM relationships
+            WHERE local_identity_uuid = ? OR remote_identity_uuid = ?`,
+        ).all(stubUuid, stubUuid) as Array<{ uuid: string; local_identity_uuid: string; remote_identity_uuid: string }>;
+        for (const r of rels) {
+          const local = r.local_identity_uuid === stubUuid ? realUuid : r.local_identity_uuid;
+          const remote = r.remote_identity_uuid === stubUuid ? realUuid : r.remote_identity_uuid;
+          // The (local,remote) pair already exists under the real identity — drop
+          // the stub-based duplicate rather than violate the UNIQUE constraint.
+          const clash = this.db.prepare(
+            'SELECT 1 FROM relationships WHERE local_identity_uuid = ? AND remote_identity_uuid = ? AND uuid <> ?',
+          ).get(local, remote, r.uuid);
+          if (clash) {
+            this.db.prepare('DELETE FROM relationships WHERE uuid = ?').run(r.uuid);
+          } else {
+            this.db.prepare(
+              `UPDATE relationships
+                  SET local_identity_uuid = ?, remote_identity_uuid = ?, updated_at = unixepoch()
+                WHERE uuid = ?`,
+            ).run(local, remote, r.uuid);
+          }
+        }
+
+        // 2. VRC credentials → real identity.
+        this.db.prepare(
+          'UPDATE credentials SET issuer_identity_uuid = ? WHERE issuer_identity_uuid = ?',
+        ).run(realUuid, stubUuid);
+        this.db.prepare(
+          'UPDATE credentials SET subject_identity_uuid = ? WHERE subject_identity_uuid = ?',
+        ).run(realUuid, stubUuid);
+
+        // 3. Fold the stub's did_documents (the contact VID) under the real
+        //    identity as a secondary, relationship-scoped document. Skip any DID
+        //    the real identity already holds (did is globally UNIQUE).
+        const docs = this.db.prepare(
+          'SELECT uuid, did FROM did_documents WHERE identity_uuid = ?',
+        ).all(stubUuid) as Array<{ uuid: string; did: string }>;
+        for (const d of docs) {
+          const held = this.db.prepare(
+            'SELECT 1 FROM did_documents WHERE identity_uuid = ? AND did = ?',
+          ).get(realUuid, d.did);
+          if (held) {
+            this.db.prepare('DELETE FROM did_documents WHERE uuid = ?').run(d.uuid);
+          } else {
+            this.db.prepare(
+              `UPDATE did_documents
+                  SET identity_uuid = ?, is_primary = 0,
+                      context_type = 'relationship', status = 'active', updated_at = unixepoch()
+                WHERE uuid = ?`,
+            ).run(realUuid, d.uuid);
+          }
+        }
+
+        // 4. Retire the stub, linking it to its replacement.
+        this.db.prepare(
+          'UPDATE identities SET superseded_by = ?, updated_at = unixepoch() WHERE uuid = ?',
+        ).run(realUuid, stubUuid);
+
+        logger.info(
+          `[IdentityResolver] reconciled contact-VID stub ${stubUuid.slice(0, 12)}… onto real identity ${realUuid.slice(0, 12)}…`,
+        );
+      } catch (err) {
+        logger.warn(
+          `[IdentityResolver] contact-VID stub reconcile skipped for ${stubUuid.slice(0, 12)}…: ${(err as Error)?.message ?? err}`,
+        );
+      }
+    }
   }
 
   /**
