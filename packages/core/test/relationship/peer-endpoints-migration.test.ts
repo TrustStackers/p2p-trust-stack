@@ -31,6 +31,11 @@ import {
   findActive,
 } from '../../src/db/repositories/peer-endpoints-repo.js';
 import * as identitiesRepo from '../../src/db/repositories/identities-repo.js';
+import * as didDocumentsRepo from '../../src/db/repositories/did-documents-repo.js';
+import { createRemoteVta } from '../../src/services/vta.js';
+import { deriveContactDid } from '../../src/relationship/contact-did.js';
+import { didToUuid } from '../../src/db/uuid-helpers.js';
+import { generateEd25519KeyPair, generateX25519KeyPair } from '../../src/crypto/primitives.js';
 import { getMigrationsDir } from '../../src/db/migrations-dir.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -134,6 +139,66 @@ test('setActiveEndpoint: a VERIFIED push may rebind a peer claimed by another id
     .get('same-peer') as { identity_uuid: string };
   assert.equal(owner.identity_uuid, currentUuid, 'the peer now belongs to the current identity');
   assert.equal(await ownsActiveEndpoint(db, 'same-peer', staleUuid), true, 'the peer is now owned by another (current) identity');
+});
+
+test('createRemoteVta aliases the peer contact VID onto the real-DID identity (no stale split)', async () => {
+  const { db, raw } = makeHarness();
+  const signing = generateEd25519KeyPair();
+  const agreement = generateX25519KeyPair();
+  const realDid = 'did:scid:vh:1:zAliasPeer';
+
+  const b58 = (bytes: Uint8Array): string => {
+    const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+    let value = BigInt(0);
+    for (const byte of bytes) value = value * BigInt(256) + BigInt(byte);
+    let out = '';
+    while (value > BigInt(0)) {
+      out = alphabet[Number(value % BigInt(58))] + out;
+      value = value / BigInt(58);
+    }
+    for (const byte of bytes) { if (byte === 0) out = '1' + out; else break; }
+    return out;
+  };
+  const mk = (key: Uint8Array, prefix: number[]): string => 'z' + b58(new Uint8Array([...prefix, ...key]));
+  const didDocument = {
+    '@context': ['https://www.w3.org/ns/did/v1'],
+    id: realDid,
+    verificationMethod: [
+      { id: `${realDid}#key-1`, type: 'Multikey', controller: realDid, publicKeyMultibase: mk(signing.publicKey, [0xed, 0x01]) },
+      { id: `${realDid}#key-2`, type: 'Multikey', controller: realDid, publicKeyMultibase: mk(agreement.publicKey, [0xec, 0x01]) },
+    ],
+    authentication: [`${realDid}#key-1`],
+    keyAgreement: [`${realDid}#key-2`],
+    service: [],
+  };
+  const publicKeys = {
+    ed25519: Buffer.from(signing.publicKey).toString('base64'),
+    x25519: Buffer.from(agreement.publicKey).toString('base64'),
+  };
+
+  // The RELATIONSHIP path materializes a server identity keyed by the CONTACT VID.
+  const contactDid = (await deriveContactDid({ did: realDid, didDocument })).did;
+  const staleUuid = didToUuid(contactDid);
+  await identitiesRepo.create(db, { realDid: contactDid, uuid: staleUuid, role: 'vta', subjectKind: 'human', custody: 'remote' });
+  await didDocumentsRepo.create(db, { identityUuid: staleUuid, did: contactDid, method: 'did:peer:4', documentJson: JSON.stringify(didDocument), isPrimary: true });
+
+  // The VERIFIED push creates the real-DID identity and must make the contact VID
+  // resolve to it — otherwise the community proposal names the stale identity and
+  // the peer never sees its invitation.
+  const { identity } = await createRemoteVta(db, {
+    realDid,
+    name: 'G7WIN11',
+    subjectKind: 'human',
+    didDocument,
+    publicKeys,
+    peerId: 'peer-x',
+    uuid: didToUuid(realDid),
+  });
+
+  const resolved = await identitiesRepo.findByRealDid(db, contactDid);
+  assert.ok(resolved, 'the contact VID must resolve to an identity');
+  assert.equal(resolved.uuid, identity.uuid, 'the contact VID resolves to the REAL identity, not the stale one');
+  assert.notEqual(resolved.uuid, staleUuid);
 });
 
 // ---------------------------------------------------------------------------

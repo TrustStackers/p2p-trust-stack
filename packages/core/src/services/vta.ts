@@ -18,6 +18,8 @@ import type { DidDocumentRow } from '../db/repositories/did-documents-repo.js';
 import * as keysRepo from '../db/repositories/keys-repo.js';
 import { setActiveEndpoint } from '../db/repositories/peer-endpoints-repo.js';
 import { extractEd25519PublicKey } from '../relationship/key-extract.js';
+import { deriveContactDid } from '../relationship/contact-did.js';
+import type { DidDocument } from '../did/types.js';
 import { logger } from '../util/logger.js';
 
 export type { Identity, SubjectKind } from '../db/repositories/identities-repo.js';
@@ -461,6 +463,64 @@ export async function ensurePrimaryDidDocument(
   return doc;
 }
 
+/**
+ * Reconcile the peer's CONTACT VID onto the CURRENT (real-DID) identity.
+ *
+ * The TSP relationship path materializes server identities keyed by the peer's
+ * CONTACT VID (`didToUuid(contactDid)`), because that is what the wire envelope
+ * carries. The identity push keys by the REAL DID. Without reconciliation, one
+ * agent ends up with TWO server identity rows — a stale contact-VID one (from
+ * the relationship) and the current real-DID one (from the push) — and a
+ * community ceremony that names the relationship's identity never matches the
+ * peer's own UUID, so the invitation is never seen. Best-effort: the push is
+ * authoritative; a failure here only means the next push retries.
+ */
+async function reconcileContactDidAlias(
+  db: DataSource,
+  identityUuid: string,
+  realDid: string,
+  didDocument: object,
+  recordedByNode?: string,
+): Promise<void> {
+  try {
+    const { did: contactDid, document } = await deriveContactDid({
+      did: realDid,
+      didDocument: didDocument as DidDocument,
+    });
+    // The current identity already aliases the contact VID → done.
+    const owned = await db.get<{ uuid: string }>(
+      'SELECT uuid FROM did_documents WHERE identity_uuid = ? AND did = ?',
+      identityUuid, contactDid,
+    );
+    if (owned) return;
+
+    // A DIFFERENT identity holds the contact VID (created by the relationship
+    // path before this peer pushed). Supersede its alias so lookups by the
+    // contact VID resolve to the CURRENT identity — the push is authoritative.
+    const stale = await db.get<{ uuid: string; identity_uuid: string }>(
+      'SELECT uuid, identity_uuid FROM did_documents WHERE did = ? AND identity_uuid <> ?',
+      contactDid, identityUuid,
+    );
+    if (stale) {
+      await db.run('DELETE FROM did_documents WHERE uuid = ?', stale.uuid);
+    }
+
+    await didDocumentsRepo.create(db, {
+      identityUuid,
+      did: contactDid,
+      method: 'did:peer:4',
+      documentJson: JSON.stringify(document),
+      isPrimary: false,
+      recordedByNode,
+    });
+    logger.info(
+      `[vta] aliased contact VID onto ${realDid.slice(0, 24)}…${stale ? ` (superseded ${stale.identity_uuid.slice(0, 8)})` : ''}`,
+    );
+  } catch (err) {
+    logger.warn(`[vta] contact-VID alias reconciliation skipped for ${realDid}: ${(err as Error)?.message ?? err}`);
+  }
+}
+
 export async function createRemoteVta(
   db: DataSource,
   input: { realDid: string; name?: string; subjectKind?: SubjectKind; didDocument: object; publicKeys: { ed25519: string; x25519: string; }; peerId?: string; multiaddrs?: string[]; recordedByNode?: string; uuid?: string; },
@@ -561,6 +621,11 @@ export async function createRemoteVta(
       // rotation changed the key; insert when the row is missing.
       await syncRemotePublicKeys(db, existing.uuid, existingDoc.uuid, input.publicKeys, input.recordedByNode);
 
+      // The relationship path keys server identities by the peer's CONTACT VID;
+      // alias it onto THIS identity so relationship lookups stop resolving to a
+      // stale duplicate row.
+      await reconcileContactDidAlias(db, existing.uuid, input.realDid, input.didDocument, input.recordedByNode);
+
       const refreshed = await identitiesRepo.findByUuid(db, existing.uuid);
       logger.info(`[vta] Updated DID document for existing identity: ${input.realDid}`);
       return {
@@ -605,5 +670,10 @@ export async function createRemoteVta(
 
   const identity = await identitiesRepo.findByUuid(db, createdIdentityUuid);
   const didDocument = await didDocumentsRepo.findByUuid(db, createdDidDocumentUuid);
+
+  // Alias the peer's CONTACT VID onto the freshly-created real-DID identity so
+  // the relationship path resolves to it (see reconcileContactDidAlias).
+  await reconcileContactDidAlias(db, createdIdentityUuid, input.realDid, input.didDocument, input.recordedByNode);
+
   return { identity: identity!, didDocument: didDocument!, publicKeys: input.publicKeys };
 }
