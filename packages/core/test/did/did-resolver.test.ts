@@ -21,6 +21,8 @@ import assert from 'node:assert/strict';
 import { createDidPeer4 } from '../../src/did/create.js';
 import { ScidVhMethod } from '../../src/did/scid-vh-method.js';
 import { DidResolver } from '../../src/did/did-resolver.js';
+import { computeRotationEntryDigest } from '../../src/did/rotation-codec.js';
+import { signEd25519 } from '../../src/crypto/primitives.js';
 import type { RotationLogSource } from '../../src/did/rotation-log-source.js';
 import type { RotationLogEntry } from '../../src/did/rotation-types.js';
 
@@ -155,4 +157,56 @@ test('DidResolver.resolve: returns notFound when no rotation log is available', 
   const result = await resolver.resolve('did:scid:vh:1:6Mkr6cy8emkvrxxEdW2rBfGv61cPpZxHmrBmEFXJS6LyPJ2');
   assert.equal(result.didDocument, null);
   assert.equal(result.didResolutionMetadata.error, 'notFound');
+});
+
+test('F-REGRESSION: resolveFromLog rejects a forged log that claims a victim DID with attacker keys', async () => {
+  // Two honest identities: the VICTIM (whose DID an attacker wants to claim) and
+  // the ATTACKER (who controls its own keys).
+  const victim = await new ScidVhMethod({}).create();
+  const attacker = await new ScidVhMethod({}).create();
+  const victimDid = victim.did;
+
+  // Forge: the attacker takes their OWN genesis (internally valid, signed with
+  // their key) and rewrites its didDocument.id to the VICTIM's DID. The SCID of
+  // that genesis — recomputed the way create() derives it, with the {SCID}
+  // placeholder — cannot equal the victim's SCID, so the binding check must
+  // reject it even though the chain validates.
+  const attackerGenesis = attacker.log[0];
+  const forgedDoc = { ...attackerGenesis.didDocument, id: victimDid };
+  const digest = computeRotationEntryDigest({
+    version: attackerGenesis.version,
+    parameters: attackerGenesis.parameters,
+    didDocument: forgedDoc,
+    prevHash: attackerGenesis.prevHash,
+    nextKeyCommitments: attackerGenesis.nextKeyCommitments,
+    createdAt: attackerGenesis.createdAt,
+  });
+  const signature = signEd25519(digest, attacker.signingKeyPair.secretKey);
+  // Classical-only forgery (no PQ signature): this is what a non-PQ attacker
+  // produces. It passes the chain checks (digest, Ed25519 self-signature,
+  // prevHash === null) precisely because validateChain accepts PQ-less entries —
+  // so the SCID binding below is the ONLY defence.
+  const forgedLog: RotationLogEntry[] = [
+    { ...attackerGenesis, mlDsa65Signature: undefined, didDocument: forgedDoc, digest, signature },
+  ];
+
+  // The forged log is internally self-consistent (validates the chain), so the
+  // SCID binding is the ONLY thing standing between the attacker and the victim's
+  // identity. Resolving the victim's DID against it must fail.
+  const method = new ScidVhMethod({});
+  assert.throws(
+    () => method.resolveFromLog(victimDid, forgedLog),
+    /SCID mismatch/,
+    'a forged log under the victim DID must be rejected',
+  );
+
+  // Sanity: the victim's own log still resolves, and a resolver fed the forged
+  // log surfaces an error rather than the attacker document.
+  const ok = method.resolveFromLog(victimDid, victim.log);
+  assert.equal(ok.id, victimDid, 'the legitimate log still resolves to the victim');
+
+  const resolver = new DidResolver({ logSource: inMemoryLogSource(forgedLog) });
+  const forgedRes = await resolver.resolve(victimDid);
+  assert.equal(forgedRes.didDocument, null, 'the facade must not return the forged document');
+  assert.equal(forgedRes.didResolutionMetadata.error, 'notFound');
 });

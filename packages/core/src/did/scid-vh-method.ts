@@ -124,6 +124,55 @@ function deriveScid(entry: Pick<RotationLogEntry, 'version' | 'parameters' | 'di
   return base58btc.encode(digest);
 }
 
+/**
+ * Extract the SCID (base58 hash) from a did:scid:vh DID string.
+ *
+ * Accepts both the current `did:scid:vh:<version>:<scid>` format and the legacy
+ * `did:scidvh:<scid>` format. Returns `null` for any DID string that is not a
+ * scid:vh DID or carries no SCID segment.
+ */
+function extractScid(did: string): string | null {
+  const m = /^did:scid:vh:\d+:(.+)$/.exec(did) ?? /^did:scidvh:(.+)$/.exec(did);
+  return m ? m[1] : null;
+}
+
+/**
+ * Verify that a did:scid:vh DID string commits to the presented rotation log's
+ * genesis entry (i.e. that the DID really matches this history).
+ *
+ * The SCID is the base58btc encoding of the SHA-256 digest of the genesis entry
+ * computed with its DID replaced by the `{SCID}` placeholder (see `create()`).
+ * This recomputes that digest from the stored genesis and requires it to equal
+ * the SCID embedded in `did`.
+ *
+ * Without this check a forged log — internally consistent, signed with the
+ * attacker's keys, but whose didDocument is named with the victim's DID —
+ * would resolve as the victim's identity. That would bind the victim's DID to
+ * the attacker's key material, including for the key-agreement decision that
+ * authorizes a device to read encrypted chat.
+ *
+ * The placeholder prefix is reconstructed from the requested DID so both the
+ * current (`did:scid:vh:1:{SCID}`) and legacy (`did:scidvh:{SCID}`) forms
+ * verify against their own derivation.
+ */
+function didCommitsToGenesis(did: string, genesis: RotationLogEntry): boolean {
+  const scid = extractScid(did);
+  if (scid == null) return false;
+  const scidStart = did.lastIndexOf(scid);
+  if (scidStart === -1) return false;
+  const placeholderDid = `${did.slice(0, scidStart)}{SCID}`;
+  const docWithPlaceholder = { ...genesis.didDocument, id: placeholderDid };
+  const digest = computeRotationEntryDigest({
+    version: genesis.version,
+    parameters: genesis.parameters,
+    didDocument: docWithPlaceholder,
+    prevHash: genesis.prevHash,
+    nextKeyCommitments: genesis.nextKeyCommitments,
+    createdAt: genesis.createdAt,
+  });
+  return base58btc.encode(digest) === scid;
+}
+
 // ---------------------------------------------------------------------------
 // ScidVhMethodConfig
 // ---------------------------------------------------------------------------
@@ -353,6 +402,20 @@ export class ScidVhMethod implements DidMethod {
     const { validEntries } = this.validateChain(log);
     if (validEntries.length === 0) {
       throw new Error(`ScidVhMethod.resolve: rotation log for ${did} has no valid entries`);
+    }
+
+    // Self-certifying-identifier binding: the requested DID must commit to the
+    // history it is being resolved against. The chain validation above proves
+    // the log is internally consistent, but it never checked that `did` actually
+    // IS the identifier this log was derived from — so a forged log whose
+    // didDocument carries the victim's DID but the attacker's keys would
+    // otherwise resolve as the victim (binding the victim's DID to the
+    // attacker's key material, including for encrypted-chat key agreement).
+    const genesis = validEntries[0];
+    if (!didCommitsToGenesis(did, genesis)) {
+      throw new Error(
+        `ScidVhMethod.resolve: DID ${did} does not commit to the presented rotation-log history (SCID mismatch)`,
+      );
     }
 
     let trusted = validEntries[validEntries.length - 1];
