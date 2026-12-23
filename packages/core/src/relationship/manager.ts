@@ -575,10 +575,26 @@ export class RelationshipManager {
     // published encryption key with no network round trip — which is what lets a
     // first contact be confidential.
     let peerDocument: DidDocument | undefined;
-    try {
-      peerDocument = this.didMethod.resolve(remoteContactDid);
-    } catch {
-      peerDocument = await this.resolvePeerDocument?.(remoteContactDid);
+    // The contact VID is a self-resolving long-form `did:peer:4` that EMBEDS its
+    // document, so it resolves offline with the peer4 method regardless of this
+    // endpoint's own DID method. A did:scid:vh agent must NOT route a peer4
+    // contact VID through its own ScidVhMethod (which would throw and fall to the
+    // utility-server lookup). Resolving it here guarantees the relationship stub
+    // carries the peer's keys — without them the stub is a bare, key-less shell
+    // (a `Peer #` node) that cannot encrypt chat or verify a personhood ack.
+    if (isLongFormPeer4(remoteContactDid)) {
+      try {
+        peerDocument = this.peer4Method.resolve(remoteContactDid);
+      } catch {
+        peerDocument = undefined;
+      }
+    }
+    if (!peerDocument) {
+      try {
+        peerDocument = this.didMethod.resolve(remoteContactDid);
+      } catch {
+        peerDocument = await this.resolvePeerDocument?.(remoteContactDid);
+      }
     }
 
     const { sealed, digest } = await buildRfi({
