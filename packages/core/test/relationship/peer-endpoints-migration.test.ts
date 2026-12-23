@@ -106,6 +106,36 @@ test('setActiveEndpoint: refuses to reassign a peer active on another identity',
   assert.equal(owner.identity_uuid, uuidA);
 });
 
+test('setActiveEndpoint: a VERIFIED push may rebind a peer claimed by another identity', async () => {
+  const { db, raw } = makeHarness();
+  const staleUuid = await identitiesRepo.create(db, {
+    realDid: 'did:peer:4:zStale', role: 'vta', subjectKind: 'human', custody: 'remote', name: null,
+  });
+  const currentUuid = await identitiesRepo.create(db, {
+    realDid: 'did:peer:4:zCurrent', role: 'vta', subjectKind: 'human', custody: 'remote', name: 'G7WIN11',
+  });
+
+  // A re-keyed device keeps its libp2p seed under a NEW identity: the peer is
+  // currently bound to the STALE identity from the previous install.
+  await setActiveEndpoint(db, { identityUuid: staleUuid, peerId: 'same-peer' });
+  assert.equal(await ownsActiveEndpoint(db, 'same-peer', staleUuid), false, 'the peer is owned by stale, not by any other identity');
+
+  // The VERIFIED identity push (`guardClaim: false`) may move the peer to the
+  // current identity — the fix for the split (refusing-to-assign) we saw after a
+  // restart that reused the peer ID under a new DID.
+  const result = await setActiveEndpoint(db, {
+    identityUuid: currentUuid,
+    peerId: 'same-peer',
+    guardClaim: false,
+  });
+  assert.equal(result.applied, true, 'a verified push must be allowed to rebind the peer');
+
+  const owner = raw.prepare('SELECT identity_uuid FROM peer_endpoints WHERE peer_id = ? AND is_active = 1')
+    .get('same-peer') as { identity_uuid: string };
+  assert.equal(owner.identity_uuid, currentUuid, 'the peer now belongs to the current identity');
+  assert.equal(await ownsActiveEndpoint(db, 'same-peer', staleUuid), true, 'the peer is now owned by another (current) identity');
+});
+
 // ---------------------------------------------------------------------------
 // hasAnyEndpoint / findByRoleAndSubjectKind (real VTA discrimination)
 // ---------------------------------------------------------------------------

@@ -524,7 +524,16 @@ export async function createRemoteVta(
       }
 
       // Record the agent's live endpoint through the guarded peer_endpoints
-      // write (refuses cross-identity claims, retires superseded endpoints).
+      // write (retires superseded endpoints of THIS identity).
+      //
+      // `guardClaim: false` — this is a VERIFIED identity push (the agent signed
+      // the coordinator transaction and proves it holds the peer ID's key), so it
+      // may take over a peer that a STALE identity row (from an earlier install /
+      // re-keyed device with the same libp2p seed) still claims. Without this, a
+      // restart that reuses the same peer ID under a new DID splits the peer
+      // across two identities — `upsertPeerEndpoint`/`setActiveEndpoint` refuse
+      // the rebind, and relationships/ceremonies keep referencing the stale
+      // identity. The push makes the CURRENT identity authoritative for the peer.
       //
       // `multiaddrs` is carried through when the push supplies it: the
       // ConnectivitySupervisor dials these to (re)reach the member, and without
@@ -536,9 +545,12 @@ export async function createRemoteVta(
           peerId: input.peerId,
           multiaddrs: input.multiaddrs,
           recordedByNode: input.recordedByNode,
+          guardClaim: false,
         });
         if (result.applied) {
           logger.info(`[vta] Recorded active endpoint for ${input.realDid}`);
+        } else {
+          logger.warn(`[vta] Could not record active endpoint for ${input.realDid}: ${result.reason ?? 'unknown'}`);
         }
       }
 
@@ -572,6 +584,8 @@ export async function createRemoteVta(
     const id = await identitiesRepo.create(tx, {
       uuid: identityUuid, realDid: input.realDid, role: 'vta', subjectKind: input.subjectKind ?? 'human',
       custody: 'remote', name: input.name, peerId: input.peerId, recordedByNode: input.recordedByNode,
+      // Verified push: a re-keyed device may move its peer off a stale identity row.
+      allowPeerReassign: true,
     });
 
     const docUuid = await didDocumentsRepo.create(tx, {

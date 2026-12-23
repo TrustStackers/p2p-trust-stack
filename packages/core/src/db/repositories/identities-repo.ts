@@ -53,6 +53,14 @@ export interface CreateIdentityInput {
   peerId?: string;
   recordedByNode?: string;
   replicatedAt?: number;
+  /**
+   * Whether a VERIFIED caller may claim a peer that is currently active on a
+   * different identity. Only the identity-push path (signed coordinator
+   * transaction) sets this: a re-keyed device that keeps its libp2p seed under a
+   * new DID must be able to move its peer off the stale identity row. Default
+   * false — every unverified path keeps refusing cross-identity claims.
+   */
+  allowPeerReassign?: boolean;
 }
 
 interface IdentityRow {
@@ -128,7 +136,7 @@ export async function create(db: DataSource, input: CreateIdentityInput): Promis
         'SELECT identity_uuid, is_active FROM peer_endpoints WHERE uuid = ?',
         pe.uuid,
       );
-      if (!owner || owner.is_active !== 1 || owner.identity_uuid === identityUuid) {
+      if (!owner || owner.is_active !== 1 || owner.identity_uuid === identityUuid || input.allowPeerReassign) {
         await db.run(
           'UPDATE peer_endpoints SET identity_uuid = ?, is_active = 1, updated_at = ? WHERE uuid = ?',
           identityUuid, now, pe.uuid,
