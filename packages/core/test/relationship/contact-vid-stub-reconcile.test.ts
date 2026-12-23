@@ -139,3 +139,68 @@ test('storeRemoteIdentityCopy reconcile is a no-op when no stub shares the key',
   const stubs = db.prepare('SELECT COUNT(*) AS c FROM identities WHERE superseded_by IS NOT NULL').get() as { c: number };
   assert.equal(stubs.c, 0, 'no identity is superseded when there is no stub');
 });
+
+test('storeRemoteIdentityCopy folds a KEY-LESS stub by contact DID (not by shared key)', () => {
+  const { db, resolver } = makeHarness();
+
+  const liveEd = generateEd25519KeyPair();
+  const contactDid = `did:peer:4:zKeylessContact${Buffer.from(liveEd.publicKey).toString('hex').slice(0, 20)}`;
+  const stubUuid = didToUuid(contactDid);
+  const meUuid = didToUuid('did:scid:vh:1:zMeKeylessLocal');
+
+  // A KEY-LESS stub: identity row + contact-VID doc, but NO keys table row. This
+  // is the `Peer #` shell the shared-key reconcile could never reach.
+  db.prepare(
+    `INSERT INTO identities (uuid, role, subject_kind, custody, created_at, updated_at)
+     VALUES (?, 'vta', 'human', 'local', 0, 0)`,
+  ).run(meUuid);
+  db.prepare(
+    `INSERT INTO identities (uuid, role, subject_kind, custody, created_at, updated_at)
+     VALUES (?, 'vta', 'human', 'remote', 0, 0)`,
+  ).run(stubUuid);
+  db.prepare(
+    `INSERT INTO did_documents (uuid, identity_uuid, did, method, is_primary, status, created_at)
+     VALUES (?, ?, ?, 'did:peer:4', 1, 'active', 0)`,
+  ).run('doc-keyless', stubUuid, contactDid);
+  db.prepare(
+    `INSERT INTO relationships
+       (uuid, local_identity_uuid, remote_identity_uuid, direction, status, created_at, updated_at)
+     VALUES ('rel-keyless', ?, ?, 'bidirectional', 'established', 0, 0)`,
+  ).run(meUuid, stubUuid);
+  db.prepare(
+    `INSERT INTO credentials
+       (uuid, vc_type, issuer_identity_uuid, subject_identity_uuid, status, valid_from, created_at)
+     VALUES ('cred-keyless', 'vrc', ?, ?, 'issued', 0, 0)`,
+  ).run(stubUuid, meUuid);
+
+  const realDid = 'did:scid:vh:1:zKeylessRealPeer';
+  const record: RemoteIdentityRecord = {
+    uuid: didToUuid(realDid),
+    realDid,
+    did: realDid,
+    method: 'did:scid:vh',
+    name: 'G7WIN11',
+    role: 'vta',
+    subjectKind: 'human',
+    custody: 'local',
+    peerId: '12D3KooWPeerKeyless',
+    vid: cesrEncode(CESR_CODES.ED25519_PUBLIC_KEY, liveEd.publicKey),
+    didDocument: { id: realDid, alsoKnownAs: [] },
+    publicKeys: { ed25519: Buffer.from(liveEd.publicKey).toString('base64'), x25519: '' },
+  };
+
+  // The KEY-LESS stub has no ed25519 key, so only the contactDid path finds it.
+  resolver.storeRemoteIdentityCopy(record, { contactDid });
+
+  const rel = db.prepare('SELECT remote_identity_uuid FROM relationships WHERE uuid = ?')
+    .get('rel-keyless') as { remote_identity_uuid: string };
+  assert.equal(rel.remote_identity_uuid, record.uuid, 'key-less stub relationship is re-pointed via contact DID');
+
+  const cred = db.prepare('SELECT issuer_identity_uuid FROM credentials WHERE uuid = ?')
+    .get('cred-keyless') as { issuer_identity_uuid: string };
+  assert.equal(cred.issuer_identity_uuid, record.uuid, 'key-less stub VRC is re-pointed via contact DID');
+
+  const stub = db.prepare('SELECT superseded_by FROM identities WHERE uuid = ?')
+    .get(stubUuid) as { superseded_by: string | null };
+  assert.equal(stub.superseded_by, record.uuid, 'the key-less stub records its replacement');
+});

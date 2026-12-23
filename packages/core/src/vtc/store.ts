@@ -695,6 +695,13 @@ export class VtcStore {
     issuerDid: string,
     subjectDid: string,
     issuerIdentity?: Record<string, unknown>,
+    /**
+     * The sender's CONTACT VID — used to locate the relationship stub (by
+     * `didToUuid(contactDid)`) so it can be folded onto the sender's real
+     * identity deterministically, even when the stub is key-less or the peer
+     * rotated keys. From the VRC ceremony's `issuerContactDid`.
+     */
+    issuerContactDid?: string,
   ): void {
     // Compute digest from the W3C VC JSON for dedup
     const digestBytes = sha256(new TextEncoder().encode(w3cVcJson));
@@ -706,7 +713,7 @@ export class VtcStore {
     // by the record's own UUID (the canonical selection key), preserves every
     // field, and forces custody='remote' (the receiver does not own the record).
     const issuer = issuerIdentity
-      ? this.resolver.storeRemoteIdentityCopy(issuerIdentity as never)
+      ? this.resolver.storeRemoteIdentityCopy(issuerIdentity as never, { contactDid: issuerContactDid })
       : this.resolver.resolveRemoteIdentity({
           did: issuerDid,
           method: 'peer4',

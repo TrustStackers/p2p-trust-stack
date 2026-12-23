@@ -356,7 +356,7 @@ export class IdentityResolver {
    * document and public keys are also materialised so the peer resolves
    * normally via lookupByDid() and community/relationship joins.
    */
-  storeRemoteIdentityCopy(record: RemoteIdentityRecord): ResolvedIdentity {
+  storeRemoteIdentityCopy(record: RemoteIdentityRecord, opts?: { contactDid?: string }): ResolvedIdentity {
     const uuid = record.uuid;
     const realDid = record.realDid || record.did;
     const method = record.method || 'peer4';
@@ -421,14 +421,20 @@ export class IdentityResolver {
     // co-admin checklist rely on to resolve the peer's display name.
     this.upsertRemotePublicKeys(uuid, didDoc.uuid, documentJson, record.publicKeys);
 
-    // Foundational re-key: fold any contact-VID stub identity that shares this
-    // peer's live Ed25519 key onto the REAL identity we just upserted. The TSP
-    // wire names a peer by its self-resolving contact VID, so relationships
-    // formed during the handshake are keyed to a nameless stub
-    // (didToUuid(contactVid)); the real identity (with the name) is only learned
-    // here. Until the stub is folded in, the co-admin checklist and the trust
-    // graph keep showing the nameless stub (CESR fallback / a bare `Peer #`).
-    this.reconcileContactVidStubs(uuid, record.publicKeys?.ed25519);
+    // Foundational re-key: fold any contact-VID stub identity for this peer onto
+    // the REAL identity we just upserted. The TSP wire names a peer by its
+    // self-resolving contact VID, so relationships formed during the handshake
+    // are keyed to a nameless stub (didToUuid(contactVid)); the real identity
+    // (with the name) is only learned here. Until the stub is folded in, the
+    // co-admin checklist and the trust graph keep showing the nameless stub
+    // (CESR fallback / a bare `Peer #`), and chat cannot encrypt to it.
+    // The contact DID (from the identity-copy/VRC ceremony) locates the stub
+    // deterministically — even when the stub is key-less or the peer rotated —
+    // with the shared Ed25519 key as a fallback.
+    this.reconcileContactVidStubs(uuid, {
+      contactDid: opts?.contactDid,
+      liveEd25519: record.publicKeys?.ed25519,
+    });
 
     return { identityUuid: uuid, didDocumentUuid: didDoc.uuid };
   }
@@ -440,42 +446,57 @@ export class IdentityResolver {
    * `did:peer:4`), which creates a stub identity row with no name. The real
    * identity (UUIDv5 of the real `did:scid:vh`, carrying the name) is learned
    * when the peer's identity record arrives (VRC `store_remote_vrc` / identity
-   * copy). Both rows publish the SAME Ed25519 key, so a stub is located by key.
+   * copy). The stub is located two ways:
+   *
+   *  1. **By contact DID** — `didToUuid(contactDid)`, the deterministic key the
+   *     handshake used. This works even when the stub carries NO keys (a bare
+   *     `Peer #` shell) and across a key rotation, because it does not depend
+   *     on matching key material.
+   *  2. **By shared Ed25519 key** — a fallback for senders that do not advertise
+   *     a contact VID.
    *
    * For each matching stub this:
    *  1. re-points `relationships` (local/remote) from the stub to the real uuid;
    *  2. re-points VRC `credentials` (issuer/subject) off the stub;
    *  3. folds the stub's `did_documents` (the contact VID) under the real
    *     identity as a secondary, relationship-scoped document;
-   *  4. retires the stub with a `superseded_by` link (so ceremony admin
+   *  4. moves the stub's `keys` onto the real identity (chat encryption needs
+   *     the peer's agreement key under the identity the relationship now keys by);
+   *  5. retires the stub with a `superseded_by` link (so ceremony admin
    *     resolution can still follow it).
    *
    * A failure here must never abort the VRC store, so it is wrapped.
    */
-  private reconcileContactVidStubs(realUuid: string, liveEd25519?: string): void {
-    if (!liveEd25519) return;
-    let bytes: Buffer;
-    try {
-      bytes = Buffer.from(liveEd25519, 'base64');
-    } catch {
-      return;
-    }
-    if (bytes.length === 0) return;
+  private reconcileContactVidStubs(realUuid: string, opts: { contactDid?: string; liveEd25519?: string }): void {
+    const stubUuids = new Set<string>();
 
-    let stubs: Array<{ uuid: string }> = [];
-    try {
-      stubs = this.db.prepare(
-        `SELECT s.uuid FROM identities s
-           JOIN keys k ON k.identity_uuid = s.uuid
-            AND k.key_type = 'ed25519' AND k.rotation_version = 0
-          WHERE k.public_key = ? AND s.uuid <> ?`,
-      ).all(bytes, realUuid) as Array<{ uuid: string }>;
-    } catch {
-      return;
+    // 1. By contact DID — deterministic, works for key-less and rotated stubs.
+    if (opts.contactDid) {
+      try {
+        const stubUuid = didToUuid(opts.contactDid);
+        if (stubUuid !== realUuid && this.db.prepare('SELECT 1 FROM identities WHERE uuid = ?').get(stubUuid)) {
+          stubUuids.add(stubUuid);
+        }
+      } catch { /* malformed contact DID — ignore */ }
     }
 
-    for (const stub of stubs) {
-      const stubUuid = stub.uuid;
+    // 2. By shared Ed25519 key — fallback when no contact DID is advertised.
+    if (opts.liveEd25519) {
+      try {
+        const bytes = Buffer.from(opts.liveEd25519, 'base64');
+        if (bytes.length > 0) {
+          const rows = this.db.prepare(
+            `SELECT s.uuid FROM identities s
+               JOIN keys k ON k.identity_uuid = s.uuid
+                AND k.key_type = 'ed25519' AND k.rotation_version = 0
+              WHERE k.public_key = ? AND s.uuid <> ?`,
+          ).all(bytes, realUuid) as Array<{ uuid: string }>;
+          for (const r of rows) stubUuids.add(r.uuid);
+        }
+      } catch { /* invalid key — ignore */ }
+    }
+
+    for (const stubUuid of stubUuids) {
       try {
         // 1. Relationships → real identity.
         const rels = this.db.prepare(
@@ -532,7 +553,29 @@ export class IdentityResolver {
           }
         }
 
-        // 4. Retire the stub, linking it to its replacement.
+        // 4. Move the stub's keys onto the real identity — the relationship now
+        //    keys by the real uuid, and chat encryption (`get()`'s FK join on
+        //    `keys.identity_uuid`) must find the peer's agreement key there. Move
+        //    only key types the real identity does not already hold.
+        const heldTypes = new Set<string>();
+        for (const k of this.db.prepare(
+          'SELECT key_type, rotation_version FROM keys WHERE identity_uuid = ?',
+        ).all(realUuid) as Array<{ key_type: string; rotation_version: number }>) {
+          heldTypes.add(`${k.key_type}@${k.rotation_version}`);
+        }
+        for (const k of this.db.prepare(
+          'SELECT uuid, key_type, rotation_version FROM keys WHERE identity_uuid = ?',
+        ).all(stubUuid) as Array<{ uuid: string; key_type: string; rotation_version: number }>) {
+          const key = `${k.key_type}@${k.rotation_version}`;
+          if (heldTypes.has(key)) {
+            this.db.prepare('DELETE FROM keys WHERE uuid = ?').run(k.uuid);
+          } else {
+            this.db.prepare('UPDATE keys SET identity_uuid = ? WHERE uuid = ?').run(realUuid, k.uuid);
+            heldTypes.add(key);
+          }
+        }
+
+        // 5. Retire the stub, linking it to its replacement.
         this.db.prepare(
           'UPDATE identities SET superseded_by = ?, updated_at = unixepoch() WHERE uuid = ?',
         ).run(realUuid, stubUuid);

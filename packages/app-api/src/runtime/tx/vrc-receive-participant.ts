@@ -94,6 +94,7 @@ export class VrcReceiveParticipant implements Participant {
           params.issuerDid,
           params.subjectDid,
           params.issuerIdentity,
+          params.issuerContactDid,
         );
 
         // Advance the mirrored ceremony session: the remote agent's VRC for us
