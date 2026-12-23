@@ -503,6 +503,12 @@ async function reconcileContactDidAlias(
     );
     if (stale) {
       await db.run('DELETE FROM did_documents WHERE uuid = ?', stale.uuid);
+      // Link the superseded identity to its replacement so ceremony admin/approver
+      // resolution can follow it (see resolveCurrentIdentityUuid).
+      await db.run(
+        'UPDATE identities SET superseded_by = ? WHERE uuid = ?',
+        identityUuid, stale.identity_uuid,
+      );
     }
 
     await didDocumentsRepo.create(db, {
