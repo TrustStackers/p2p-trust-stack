@@ -531,27 +531,50 @@ export class IdentityResolver {
           'UPDATE credentials SET subject_identity_uuid = ? WHERE subject_identity_uuid = ?',
         ).run(realUuid, stubUuid);
 
-        // 3. Fold the stub's did_documents (the contact VID) under the real
-        //    identity as a secondary, relationship-scoped document. Skip any DID
-        //    the real identity already holds (did is globally UNIQUE).
-        const docs = this.db.prepare(
-          'SELECT uuid, did FROM did_documents WHERE identity_uuid = ?',
-        ).all(stubUuid) as Array<{ uuid: string; did: string }>;
-        for (const d of docs) {
-          const held = this.db.prepare(
-            'SELECT 1 FROM did_documents WHERE identity_uuid = ? AND did = ?',
-          ).get(realUuid, d.did);
-          if (held) {
-            this.db.prepare('DELETE FROM did_documents WHERE uuid = ?').run(d.uuid);
-          } else {
-            this.db.prepare(
-              `UPDATE did_documents
-                  SET identity_uuid = ?, is_primary = 0,
-                      context_type = 'relationship', status = 'active', updated_at = unixepoch()
-                WHERE uuid = ?`,
-            ).run(realUuid, d.uuid);
-          }
+        // 3. Fold the stub's did_documents (the contact VID) under the real identity.
+      //    Skip any DID the real identity already holds (did is globally UNIQUE).
+      //    The CONTACT VID is kept as the PRIMARY doc (demoting the real-DID doc
+      //    that storeRemoteIdentityCopy set primary). This is what keeps
+      //    `RelationshipRecord.remoteDid` — which the VRC ceremony uses as its
+      //    session key — STABLE across the re-key. Without it, remoteDid flips
+      //    contact-VID → real-DID the moment the stub is folded, orphaning the
+      //    ceremony session (keyed by the old contact VID) so the mutual-ack
+      //    flags land in a phantom session and the gate never opens ("canceled").
+      const docs = this.db.prepare(
+        'SELECT uuid, did, is_primary FROM did_documents WHERE identity_uuid = ?',
+      ).all(stubUuid) as Array<{ uuid: string; did: string; is_primary: number }>;
+      let contactDocUuid: string | null = null;
+      for (const d of docs) {
+        const held = this.db.prepare(
+          'SELECT 1 FROM did_documents WHERE identity_uuid = ? AND did = ?',
+        ).get(realUuid, d.did);
+        if (held) {
+          this.db.prepare('DELETE FROM did_documents WHERE uuid = ?').run(d.uuid);
+        } else {
+          this.db.prepare(
+            `UPDATE did_documents
+                SET identity_uuid = ?, is_primary = 0,
+                    context_type = 'relationship', status = 'active', updated_at = unixepoch()
+              WHERE uuid = ?`,
+          ).run(realUuid, d.uuid);
+          // The stub's PRIMARY doc is the peer's contact VID — the stable wire
+          // address the ceremony session is keyed by.
+          if (d.is_primary === 1) contactDocUuid = d.uuid;
         }
+      }
+      if (contactDocUuid) {
+        // Make the contact VID the primary doc and demote the real-DID doc, so
+        // record.remoteDid stays the contact VID (session key stable).
+        this.db.prepare(
+          `UPDATE did_documents
+              SET is_primary = 1, context_type = 'relationship', status = 'active', updated_at = unixepoch()
+            WHERE uuid = ?`,
+        ).run(contactDocUuid);
+        this.db.prepare(
+          `UPDATE did_documents SET is_primary = 0, updated_at = unixepoch()
+            WHERE identity_uuid = ? AND uuid != ? AND is_primary = 1`,
+        ).run(realUuid, contactDocUuid);
+      }
 
         // 4. Move the stub's keys onto the real identity — the relationship now
         //    keys by the real uuid, and chat encryption (`get()`'s FK join on

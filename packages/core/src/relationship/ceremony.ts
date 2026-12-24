@@ -476,6 +476,25 @@ async function advanceCeremonyInner(
 ): Promise<VrcCeremonyStepResult> {
   const session = await ctx.ceremonyStore.getById(sessionId);
   if (!session) return { advanced: false, phase: 'personhood', step: 'unknown' };
+
+  // ── INSTRUMENTATION: session-key drift detector ──────────────────────────
+  // The saga session is keyed by (local_did, remote_did) where remote_did is the
+  // relationship's remoteDid (the remote identity's PRIMARY did_documents.did).
+  // Any identity re-key that changes which DID is primary flips remoteDid out
+  // from under an in-flight ceremony, orphaning the session (its ack flags land
+  // in a phantom row and the mutual gate never opens → "canceled"). Report the
+  // drift loudly so a regression is visible in the agent log the moment it
+  // happens, instead of surfacing only as a UI "ceremony cancelled" 60s later.
+  const relForSession = ctx.store.get(ctx.identity.did, session.remoteDid);
+  if (relForSession && relForSession.remoteDid && relForSession.remoteDid !== session.remoteDid) {
+    logger.warn(
+      `[ceremony] ⚠ SESSION KEY DRIFT ${session.sessionId.slice(0, 8)}: ` +
+      `session.remoteDid=${session.remoteDid.slice(0, 16)}… ` +
+      `record.remoteDid=${relForSession.remoteDid.slice(0, 16)}… ` +
+      `(the relationship remoteDid changed after the session was created — ack flags may be landing in a phantom session)`,
+    );
+  }
+
   if (session.phase === 'complete' || session.phase === 'failed') {
     // A session can be DERIVED to 'complete' by `setLeg()` on the leg that set
     // its last flag, so this pass never reaches the completion block below.

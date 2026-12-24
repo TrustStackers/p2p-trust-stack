@@ -104,7 +104,19 @@ test('storeRemoteIdentityCopy folds the contact-VID stub onto the real identity'
     'SELECT identity_uuid, is_primary, context_type, did FROM did_documents WHERE uuid = ?',
   ).get('doc-stub') as { identity_uuid: string; is_primary: number; context_type: string | null; did: string };
   assert.equal(doc.identity_uuid, record.uuid, 'the contact-VID doc is folded under the real identity');
-  assert.equal(doc.is_primary, 0, 'the contact-VID doc is a secondary (non-primary) document');
+  // The contact VID stays PRIMARY so `RelationshipRecord.remoteDid` — the VRC
+  // ceremony session key — does not flip to the real DID when the relationship
+  // is re-pointed (which would orphan the in-flight ceremony session).
+  assert.equal(doc.is_primary, 1, 'the contact-VID doc stays the PRIMARY document');
+
+  // The relationship's remoteDid must be UNCHANGED by the re-key (still the
+  // contact VID), so a ceremony session keyed on it does not drift.
+  const relRow = db.prepare(
+    `SELECT rid.did AS remote_did FROM relationships r
+        JOIN did_documents rid ON rid.identity_uuid = r.remote_identity_uuid AND rid.is_primary = 1
+       WHERE r.uuid = 'rel-stub'`,
+  ).get() as { remote_did: string };
+  assert.equal(relRow.remote_did, contactDid, 'remoteDid is stable (contact VID) across the re-key');
   assert.equal(doc.context_type, 'relationship', 'the contact-VID doc is scoped to the relationship');
 
   const stub = db.prepare('SELECT superseded_by FROM identities WHERE uuid = ?')
