@@ -22,6 +22,7 @@
  */
 import { requireAgent, type DomainContext } from './context.js';
 import { StackError } from '../errors.js';
+import { logger } from '@p2p-trust-stack/core/util/logger.js';
 import * as identitiesRepo from '@p2p-trust-stack/core/db/repositories/identities-repo.js';
 import * as governanceRepo from '@p2p-trust-stack/core/db/repositories/governance-repo.js';
 import * as membershipsRepo from '@p2p-trust-stack/core/db/repositories/memberships-repo.js';
@@ -266,7 +267,11 @@ export function createCommunitiesApi(ctx: DomainContext, deps: CommunitiesDeps):
             found.push({ uuid: c.uuid, name: c.name ?? null, did: c.did ?? null, namespace: null });
           }
         }
-      } catch { /* the local list is best-effort; the server answer below still counts */ }
+      } catch (err) {
+        // NOT silent: an empty picker is a real symptom and the cause must be
+        // visible in the agent log rather than swallowed into a bare [].
+        logger.warn(`[communities] parents(): local community list unavailable: ${(err as Error)?.message ?? err}`);
+      }
 
       // (b) The namespace VTN this agent's server serves. The namespace VTN is a SERVER-side identity and an
       // agent only receives records for communities it is a MEMBER of, so an agent that joined a VTC but not
@@ -284,7 +289,16 @@ export function createCommunitiesApi(ctx: DomainContext, deps: CommunitiesDeps):
             namespace: info.namespace ?? null,
           });
         }
-      } catch { /* the server is optional here — the picker still offers the local entries */ }
+      } catch (err) {
+        // NOT silent: this query is the ONLY source of the namespace VTN (the
+        // agent has no local row for it), so a failure here is exactly why the
+        // create-community picker can show only "None — standalone VTC". The
+        // UI re-fetches on a timer, and this log says why it was empty.
+        logger.warn(
+          `[communities] parents(): namespace_info query failed — the parent-VTN list omits the server's namespace VTN: ` +
+          `${(err as Error)?.message ?? err}`,
+        );
+      }
 
       // Dedupe by uuid, preferring the entry that carries a namespace: it is the more informative label, and
       // the value the picker submits is identical either way.
