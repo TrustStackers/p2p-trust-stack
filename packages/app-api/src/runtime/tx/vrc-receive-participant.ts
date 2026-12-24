@@ -89,10 +89,18 @@ export class VrcReceiveParticipant implements Participant {
       try {
         // Store the remote peer's VRC in the local credentials table.
         // storeReceivedDtgVrc is idempotent: digest-based dedup.
+        //
+        // The received VRC is the PEER's VRC whose subject is THIS agent. The
+        // sender addressed the subject by our CONTACT VID (its session key),
+        // but our local identity is keyed by our real DID. Resolve the subject
+        // to the LOCAL identity (`this.localDid`) — passing the contact VID on
+        // would make `storeReceivedDtgVrc` mint a phantom nameless identity for
+        // our own contact VID, which then shows up in the graph as a second
+        // "VRC to Peer #<uuid>" node that does not exist.
         this.vtcStore.storeReceivedDtgVrc(
           params.w3cVcJson,
           params.issuerDid,
-          params.subjectDid,
+          this.localDid,
           params.issuerIdentity,
           params.issuerContactDid,
         );

@@ -132,10 +132,16 @@ function friendlyLabel(
   if (meta.subjectKind === 'organization') return 'Utility Server';
   if (meta.subjectKind === 'ai_agent') return 'AI Agent';
   if (meta.subjectKind === 'object') return 'Object';
-  // Fall back to a truncated VID (the CESR-encoded Ed25519 public key) — the actual public identifier the user
-  // shared via OOBI — rather than a meaningless internal database UUID fragment.
   if (meta.vid) return meta.vid.slice(0, 16) + '…';
-  return `Peer #${uuid.slice(0, 8)}`;
+  // No name, no registered name, no known role, and NO key material either.
+  // That is not a peer — it is an unresolved identity row (a phantom created by
+  // resolving a DID that maps to no identity). Do NOT invent a `Peer #<uuid>`
+  // label for it: that masked exactly such a bug as a plausible-looking node in
+  // the trust graph. Fail loudly so the data defect is exposed and fixed.
+  throw new Error(
+    `relationships-graph: identity ${uuid} has no name, no registered name and no key — ` +
+    'refusing to render an unresolved identity as a peer (data defect)',
+  );
 }
 
 /** `canonicalize.get(uuid) ?? uuid` — an ephemeral row's uuid maps to its real identity's uuid. */

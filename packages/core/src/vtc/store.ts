@@ -714,14 +714,22 @@ export class VtcStore {
     // field, and forces custody='remote' (the receiver does not own the record).
     const issuer = issuerIdentity
       ? this.resolver.storeRemoteIdentityCopy(issuerIdentity as never, { contactDid: issuerContactDid })
-      : this.resolver.resolveRemoteIdentity({
+      : (this.resolver.lookupByDid(issuerDid) ?? this.resolver.resolveRemoteIdentity({
           did: issuerDid,
           method: 'peer4',
-        });
-    const subject = this.resolver.resolveRemoteIdentity({
-      did: subjectDid,
-      method: 'peer4',
-    });
+        }));
+    // The SUBJECT may already be a known identity — on the receiving side it is
+    // THIS agent's own local identity (see VrcReceiveParticipant). Resolve an
+    // existing identity as-is; only materialise a remote stub when the DID is
+    // truly unknown. Calling resolveRemoteIdentity unconditionally would (a)
+    // mint a phantom identity when the DID is a contact VID that maps to no row,
+    // and (b) overwrite a known identity's DID-document method (e.g. the local
+    // did:scid:vh document) with 'peer4'.
+    const subject = this.resolver.lookupByDid(subjectDid)
+      ?? this.resolver.resolveRemoteIdentity({
+        did: subjectDid,
+        method: 'peer4',
+      });
 
     // Idempotency — first-wins dedup on TWO independent keys so the same
     // logical VRC can never be written twice by different paths:
